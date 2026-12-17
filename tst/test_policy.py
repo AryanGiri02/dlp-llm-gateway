@@ -197,6 +197,52 @@ class DecideTest(unittest.TestCase):
                 self.assertNotIn(SECRET, str(caught.exception))
 
 
+class ContainerPathTest(unittest.TestCase):
+    def setUp(self):
+        self.policy = _policy()
+
+    def test_strict_rule_prefixes_are_container_paths(self):
+        result = Direction.TOOL_RESULT
+        for path in ((), ("manager",), ("contacts",), ("contacts", "[]")):
+            with self.subTest(path=path):
+                self.assertTrue(self.policy.is_container_path("lookup_employee", result, path))
+        self.assertTrue(
+            self.policy.is_container_path("update_record", Direction.TOOL_INPUT, ("emergency_contact",))
+        )
+
+    def test_leaves_unknown_paths_and_tools_are_not_container_paths(self):
+        result = Direction.TOOL_RESULT
+        cases = (
+            ("lookup_employee", result, ("name",)),
+            ("lookup_employee", result, ("manager", "name")),
+            ("lookup_employee", result, ("home_address",)),
+            ("lookup_employee", result, (SECRET,)),
+            ("lookup_employee", result, ("[]",)),
+            ("update_record", result, ("emergency_contact",)),
+            ("no_such_tool", result, ()),
+            ("lookup_employee", "tool_result", ()),
+            ("lookup_employee", result, "manager"),
+            ("lookup_employee", result, (1,)),
+            (None, result, ()),
+        )
+        for tool, direction, path in cases:
+            with self.subTest(tool=tool, direction=direction, path=path):
+                self.assertFalse(self.policy.is_container_path(tool, direction, path))
+
+    def test_root_array_prefix_is_container_path(self):
+        contract = ToolContract.from_config({"tools": {"t": {"tool_result": ["[].name"]}}})
+        policy = FieldPolicy.from_config(
+            {"rules": [_rule("t", "tool_result", "[].name", "allow")]}, contract
+        )
+        self.assertTrue(policy.is_container_path("t", Direction.TOOL_RESULT, ()))
+        self.assertTrue(policy.is_container_path("t", Direction.TOOL_RESULT, ("[]",)))
+        self.assertFalse(policy.is_container_path("t", Direction.TOOL_RESULT, ("name",)))
+
+    def test_container_paths_do_not_affect_equality_or_repr(self):
+        self.assertEqual(_policy(), _policy())
+        self.assertNotIn("_container_paths", repr(self.policy))
+
+
 class CoverageTest(unittest.TestCase):
     def test_complete_policy_covers_every_contract_path(self):
         policy = _policy()

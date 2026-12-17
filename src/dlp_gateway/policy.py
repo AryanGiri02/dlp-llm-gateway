@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 
@@ -224,9 +224,15 @@ class FieldPolicy:
     Only from_config checks coverage against a ToolContract and the supported
     categories. Direct construction checks key and value types only, so the
     gateway must be given a policy built by from_config.
+
+    Container paths are the strict prefixes of rule paths, precomputed once;
+    the root () is a container path for every (tool, direction) with rules.
     """
 
     rules: Mapping[tuple[str, Direction, FieldPath], Decision]
+    _container_paths: frozenset[tuple[str, Direction, FieldPath]] = field(
+        init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.rules, Mapping):
@@ -243,6 +249,15 @@ class FieldPolicy:
             if not isinstance(decision, Decision):
                 raise PolicyConfigError(["policy.rules: invalid decision"])
         object.__setattr__(self, "rules", MappingProxyType(dict(self.rules)))
+        object.__setattr__(
+            self,
+            "_container_paths",
+            frozenset(
+                (tool, direction, path[:end])
+                for tool, direction, path in self.rules
+                for end in range(len(path))
+            ),
+        )
 
     @classmethod
     def from_config(
@@ -359,6 +374,20 @@ class FieldPolicy:
                 [f"unknown field path for {tool}/{direction.value}"]
             )
         raise PolicyCoverageError(["unknown tool or field path"])
+
+    def is_container_path(self, tool: str, direction: Direction, path: FieldPath) -> bool:
+        """Return True if path is a strict prefix of a rule path for tool+direction.
+
+        Only such paths may hold an object or array. Invalid input gives False.
+        """
+        if not (
+            isinstance(tool, str)
+            and isinstance(direction, Direction)
+            and isinstance(path, tuple)
+            and all(isinstance(segment, str) for segment in path)
+        ):
+            return False
+        return (tool, direction, path) in self._container_paths
 
 
 def _sort_key(key: tuple[str, Direction, FieldPath]) -> tuple[str, str, FieldPath]:

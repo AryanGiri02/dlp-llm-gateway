@@ -134,6 +134,19 @@ class _SpyStore:
         pass
 
 
+class _AnyContainer:
+    """Wraps a policy so every path may hold a container (depth/cycle tests)."""
+
+    def __init__(self, policy):
+        self._policy = policy
+
+    def decide(self, tool, direction, path):
+        return self._policy.decide(tool, direction, path)
+
+    def is_container_path(self, tool, direction, path):
+        return not path or path[-1] != "[]"
+
+
 class _ProtectionTestCase(unittest.TestCase):
     def setUp(self):
         self.policy = FieldPolicy.from_config(POLICY, ToolContract.from_config(CONTRACT))
@@ -260,6 +273,62 @@ class FailClosedTest(_ProtectionTestCase):
         self.assert_safe_failure({SECRET_EMAIL: "x"}, "uncovered field")
         self.assert_safe_failure({"name": SECRET_NAME}, "uncovered field", tool="unknown_tool")
 
+    def test_uncovered_containers_fail_before_any_store_call(self):
+        cases = (
+            ({SECRET_NAME: [], "title": "x"}, "lookup_employee"),
+            ({SECRET_NAME: {}}, "lookup_employee"),
+            ({"manager": {SECRET_NAME: []}}, "lookup_employee"),
+            ({"home_address": {}}, "lookup_employee"),
+            ({"home_address": []}, "lookup_employee"),
+            ({"title": "x", "home_address": {"street": {}}}, "lookup_employee"),
+            ({"contacts": [{SECRET_EMAIL: {}}]}, "lookup_employee"),
+            ({"contacts": [[]]}, "lookup_employee"),
+            ([[]], "list_employees"),
+            ({}, "no_such_tool"),
+            ([], "no_such_tool"),
+            ({}, "list_titles"),
+            ([], "lookup_employee"),
+        )
+        spy = _SpyStore()
+        protector = MessageProtector(self.policy, spy)
+        error = self.assert_safe_failure([{}], "policy rule targets a container", tool="list_titles", protector=protector)
+        self.assertEqual([], spy.calls)
+        for payload, tool in cases:
+            with self.subTest(payload=payload, tool=tool):
+                spy = _SpyStore()
+                protector = MessageProtector(self.policy, spy)
+                error = self.assert_safe_failure(payload, "uncovered field", tool=tool, protector=protector)
+                self.assertIsNone(error.field_path)
+                self.assertEqual([], spy.calls)
+                self.assertNotIn(SECRET_NAME, repr(error.args))
+                self.assertNotIn(SECRET_EMAIL, repr(error.args))
+
+    def test_uncovered_empty_container_leaves_real_store_unchanged(self):
+        with self.assertRaises(ProtectionError):
+            self.protect({"name": SECRET_NAME, SECRET_NAME: []})
+        result = self.protect({"name": "Carol"})
+        self.assertEqual({"name": "[NAME_1_AAAAAA]"}, to_plain(result.payload))
+
+    def test_known_empty_containers_still_pass(self):
+        for payload in ({}, {"contacts": []}, {"manager": {}}, {"contacts": [{}]}):
+            with self.subTest(payload=payload):
+                result = self.protect(payload)
+                self.assertEqual(payload, to_plain(result.payload))
+                self.assertEqual({}, dict(result.category_counts))
+        self.assertEqual((), self.protect([], tool="list_employees").payload)
+        empty_args = self.protect({"emergency_contact": {}}, tool="update_record", direction=INPUT)
+        self.assertEqual({"emergency_contact": {}}, to_plain(empty_args.payload))
+
+    def test_path_configured_as_object_and_array_fails_closed(self):
+        contract = ToolContract.from_config({"tools": {"t": {"tool_result": ["a.[].x", "a.y"]}}})
+        policy = FieldPolicy.from_config(
+            {"rules": [_r("t", "tool_result", "a.[].x", "allow"), _r("t", "tool_result", "a.y", "allow")]},
+            contract,
+        )
+        protector = MessageProtector(policy, _SpyStore())
+        self.assertEqual({"a": [{"x": 1}]}, to_plain(self.protect({"a": [{"x": 1}]}, tool="t", protector=protector).payload))
+        self.assert_safe_failure({"a": {"y": 1}}, "uncovered field", tool="t", protector=protector)
+
     def test_container_rule_cannot_pass_a_subtree(self):
         for manager in ({"name": SECRET_NAME, "ssn": SECRET_SSN}, {}, [SECRET_NAME], []):
             with self.subTest(manager=manager):
@@ -306,13 +375,15 @@ class FailClosedTest(_ProtectionTestCase):
             with self.subTest(value=type(value).__name__):
                 self.assert_safe_failure({"title": value}, "not a JSON value")
         self.assert_safe_failure({1: SECRET_NAME}, "invalid object key")
-        self.assert_safe_failure({"[]": SECRET_NAME}, "invalid object key", tool="list_titles")
+        self.assert_safe_failure({"[]": SECRET_NAME}, "invalid object key")
 
     def test_deep_and_cyclic_input_fail_safely(self):
         deep = SECRET_NAME
         for _ in range(5000):
             deep = {"nested": deep}
-        self.assert_safe_failure(deep, "nesting too deep")
+        self.assert_safe_failure(deep, "uncovered field")
+        permissive = MessageProtector(_AnyContainer(self.policy), _SpyStore())
+        self.assert_safe_failure(deep, "nesting too deep", protector=permissive)
         cyclic = {"title": SECRET_NAME}
         cyclic["manager"] = cyclic
         self.assert_safe_failure(cyclic, "cyclic value")
@@ -339,11 +410,29 @@ class FailClosedTest(_ProtectionTestCase):
             def decide(self, tool, direction, path):
                 raise RuntimeError(f"boom {path}")
 
-        class BadDecisionPolicy:
-            def decide(self, tool, direction, path):
-                return "allow"
+            def is_container_path(self, tool, direction, path):
+                return path == ()
 
-        cases = ((BrokenPolicy(), "policy failure"), (BadDecisionPolicy(), "invalid policy decision"))
+        class BadDecisionPolicy(BrokenPolicy):
+            def decide(self, tool, direction, path):
+                if path == ("name",):
+                    return "allow"
+                raise PolicyCoverageError(["unknown field path"])
+
+        class BrokenContainerPolicy(BrokenPolicy):
+            def is_container_path(self, tool, direction, path):
+                raise RuntimeError(f"boom {path}")
+
+        class TruthyContainerPolicy(BrokenPolicy):
+            def is_container_path(self, tool, direction, path):
+                return "yes"
+
+        cases = (
+            (BrokenPolicy(), "policy failure"),
+            (BadDecisionPolicy(), "invalid policy decision"),
+            (BrokenContainerPolicy(), "policy failure"),
+            (TruthyContainerPolicy(), "uncovered field"),
+        )
         for policy, reason in cases:
             with self.subTest(policy=type(policy).__name__):
                 protector = MessageProtector(policy, _SpyStore())
@@ -398,9 +487,20 @@ class SubstitutionTest(_ProtectionTestCase):
                     return Decision(Action.TOKENIZE, "NAME")
                 raise PolicyCoverageError(["unknown field path"])
 
+            def is_container_path(self, tool, direction, path):
+                return path == ()
+
         self.assertIsInstance(self.policy, FieldDecider)
         self.assertIsInstance(AllowNames(), FieldDecider)
+
+        class DecideOnly:
+            def decide(self, tool, direction, path):
+                return Decision(Action.ALLOW)
+
         spy = _SpyStore()
+        self.assertNotIsInstance(DecideOnly(), FieldDecider)
+        with self.assertRaises(ProtectionError):
+            MessageProtector(DecideOnly(), spy)
         protector = MessageProtector(AllowNames(), spy)
         result = protector.protect({"name": SECRET_NAME}, tool="any_tool", direction=INPUT, scope=self.scope)
         self.assertEqual({"name": "[NAME_1_SPY000]"}, to_plain(result.payload))

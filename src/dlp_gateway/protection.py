@@ -11,9 +11,16 @@ and builds a new frozen payload:
 
 Only primitive leaves get a decision. A rule that matches an object or array
 fails closed, so a later nested field can never ride along under a container
-rule. An uncovered leaf, a non-JSON value, cyclic or too-deep input also fail
-closed. The whole payload is checked before the store is called, so a failing
-payload mints no tokens. Input is never mutated.
+rule. Every object or array, the root included, must sit at a known container
+path (a strict prefix of a rule path), so an unknown key fails closed even when
+its value is empty. The kind must match too: an array needs a known "[]" child
+path and an object must not have one (a path configured as both fails closed).
+An uncovered leaf, a non-JSON value, cyclic or too-deep input also fail closed.
+Input is never mutated.
+
+The whole payload is validated before the store is called, so a payload that
+fails validation mints no tokens. A token-store failure during the second pass
+may leave tokens minted earlier in that pass in the same scope.
 
 ProtectionError carries a fixed reason and, at most, a config-defined field
 path; never payload values, tokens or scope ids. Free text, model calls,
@@ -53,6 +60,10 @@ class FieldDecider(Protocol):
 
     def decide(self, tool: str, direction: Direction, path: FieldPath) -> Decision:
         """Return the decision for a path, or raise PolicyError if uncovered."""
+        ...
+
+    def is_container_path(self, tool: str, direction: Direction, path: FieldPath) -> bool:
+        """Return True only if an object or array may appear at path."""
         ...
 
 
@@ -167,6 +178,11 @@ class _Walk:
             raise ProtectionError("nesting too deep")
         if path and self._rule_exists(path):
             raise ProtectionError("policy rule targets a container", _dotted(path))
+        if not self._is_container_path(path):
+            raise ProtectionError("uncovered field")
+        has_items = self._is_known(path + (ARRAY_ITEM,))
+        if has_items != isinstance(value, (list, tuple)):
+            raise ProtectionError("uncovered field")
         self._active.add(id(value))
         try:
             return build(value, path)
@@ -216,6 +232,16 @@ class _Walk:
         if not isinstance(decision, Decision):
             raise ProtectionError("invalid policy decision")
         return decision
+
+    def _is_container_path(self, path: FieldPath) -> bool:
+        try:
+            known = self._policy.is_container_path(self._tool, self._direction, path)
+        except Exception:
+            raise ProtectionError("policy failure") from None
+        return known is True
+
+    def _is_known(self, path: FieldPath) -> bool:
+        return self._rule_exists(path) or self._is_container_path(path)
 
     def _rule_exists(self, path: FieldPath) -> bool:
         # Queried only to refuse a rule on a container; never applied to one.
