@@ -6,10 +6,10 @@ redis-py is imported only by from_url, so the core package and its tests need
 no dependency and no network.
 
 Layout (prefix defaults to "dlpgw"; <ns> is a SHA-256 digest of the scope):
-* <prefix>:s:<ns>:meta  hash: "scope" -> canonical scope, "tag" -> tag,
-                         "n:<CATEGORY>" -> per-category counter
+* <prefix>:s:<ns>:meta  hash: "scope" -> canonical scope, "tag" -> tag
 * <prefix>:s:<ns>:v     hash: digest(ns, category, value) -> token
 * <prefix>:s:<ns>:t     hash: token -> raw value
+* <prefix>:c:<tag>      hash: "<CATEGORY>" -> counter (never deleted)
 * <prefix>:tags         set of every tag ever issued (never reused)
 Key names and hash fields hold digests, categories and tokens only; raw
 values and scope ids appear only as hash values. Every read checks the stored
@@ -25,6 +25,9 @@ instance gives the same guarantees as InMemoryTokenStore. Across instances
   then claimed with HSETNX on the value hash; a loser deletes its own token
   and returns the winner's. The same value therefore always gets one token,
   and a lost race leaves a harmless gap in that category's counter.
+* delete_scope removes only the scope keys. A tag is never reused and its
+  counter only grows, so every token string is minted at most once: a write
+  racing a delete cannot re-bind an old placeholder to another value.
 No TTL yet. The adapter never logs and never retries a command; any client,
 reply or decoding failure raises a fixed-text TokenStoreError from None, so no
 URL, host, password, command, key, token or value is exposed.
@@ -147,7 +150,9 @@ class RedisTokenStore:
             existing = _text(self._call("hget", keys["v"], field))
             if existing is not None:
                 return self._verified(keys, existing, category, value)
-            counter = _integer(self._call("hincrby", keys["meta"], f"n:{category}", 1))
+            # Counters live per tag, outside the deletable scope keys, so a writer
+            # that read the tag before a delete_scope can only mint an unused token.
+            counter = _integer(self._call("hincrby", f"{self._prefix}:c:{tag}", category, 1))
             if counter < 1:
                 raise TokenStoreError(_BAD_REPLY)
             token = f"[{category}_{counter}_{tag}]"

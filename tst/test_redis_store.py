@@ -197,6 +197,100 @@ class SharedStateTest(unittest.TestCase):
         self.assertEqual(4, len(stores[1].known_values(self.scope)))
 
 
+class DeleteRaceTest(unittest.TestCase):
+    """Audit B-1: a scope delete between a writer's tag read and its counter
+    allocation must never let an old placeholder re-bind to another value."""
+
+    def stale_write(self, server, value, tag_seed, deleter):
+        """Writer reads the scope tag, then deleter runs delete_scope before the counter step."""
+        state = {}
+
+        def interleave(name, args):
+            if name == "hincrby" and not state.get("done"):
+                state["done"] = True
+                deleter.delete_scope(scope())
+
+        writer = RedisTokenStore(FakeRedis(server, before_command=interleave), tag_factory=tags(tag_seed))
+        token = writer.get_or_create(scope(), "NAME", value)
+        self.assertTrue(state.get("done"), "the delete was injected")
+        return token
+
+    def assert_bound(self, store, minted):
+        for token, value in minted.items():
+            self.assertIn(store.resolve(scope(), token), (value, None), token)
+
+    def test_stale_writer_cannot_rebind_a_deleted_placeholder(self):
+        server = FakeRedisServer()
+        deleter = RedisTokenStore(FakeRedis(server), tag_factory=tags("AAAAAA"))
+        alice = deleter.get_or_create(scope(), "NAME", "Alice")
+        self.assertEqual("[NAME_1_AAAAAA]", alice)
+        bob = self.stale_write(server, "Bob", "BBBBBB", deleter)
+        later = RedisTokenStore(FakeRedis(server), tag_factory=tags("CCCCCC"))
+        carol = later.get_or_create(scope(), "NAME", "Carol")
+        self.assertNotEqual(alice, bob)
+        self.assertNotEqual("Bob", later.resolve(scope(), alice))
+        self.assertIsNone(later.resolve(scope(), alice))
+        self.assertEqual("CCCCCC", TOKEN_PATTERN.fullmatch(carol).group("tag"), "the old tag is not reused")
+        self.assert_bound(later, {alice: "Alice", bob: "Bob", carol: "Carol"})
+
+    def test_counters_are_per_category_and_survive_delete(self):
+        server = FakeRedisServer()
+        store = RedisTokenStore(FakeRedis(server), tag_factory=tags("AAAAAA", "CCCCCC"))
+        self.assertEqual("[NAME_1_AAAAAA]", store.get_or_create(scope(), "NAME", "Alice"))
+        self.assertEqual("[EMAIL_1_AAAAAA]", store.get_or_create(scope(), "EMAIL", SECRET))
+        self.assertEqual("[NAME_2_AAAAAA]", store.get_or_create(scope(), "NAME", "Bob"))
+        store.delete_scope(scope())
+        self.assertEqual({b"NAME": b"2", b"EMAIL": b"1"}, server.data[b"dlpgw:c:AAAAAA"])
+        self.assertEqual("[EMAIL_1_CCCCCC]", store.get_or_create(scope(), "EMAIL", SECRET))
+        self.assertEqual({b"dlpgw:c:AAAAAA", b"dlpgw:c:CCCCCC", b"dlpgw:tags"}, {k for k in server.data if b":s:" not in k})
+
+    def test_repeated_delete_and_recreate_cycles_never_rebind(self):
+        server = FakeRedisServer()
+        seeds = [f"{c * 6}" for c in "DEFGHJKLMN"]
+        deleter = RedisTokenStore(FakeRedis(server), tag_factory=tags("AAAAAA", *seeds[:5]))
+        minted = {}
+        scope_tags = []
+        for cycle in range(5):
+            first = deleter.get_or_create(scope(), "NAME", f"Person{cycle}")
+            scope_tags.append(TOKEN_PATTERN.fullmatch(first).group("tag"))
+            stale = self.stale_write(server, f"Stale{cycle}", seeds[5 + cycle], deleter)
+            for token, value in ((first, f"Person{cycle}"), (stale, f"Stale{cycle}")):
+                self.assertNotIn(token, minted, "a token string is never minted twice")
+                minted[token] = value
+            self.assert_bound(deleter, minted)
+            deleter.delete_scope(scope())
+        self.assertEqual(len(scope_tags), len(set(scope_tags)), "every recreated scope gets a new tag")
+
+    def test_counter_reply_failures_fail_closed(self):
+        class Lying(FakeRedis):
+            def __init__(self, reply):
+                super().__init__()
+                self.reply = reply
+
+            def _run(self, name, *args):
+                if name == "hincrby":
+                    if isinstance(self.reply, Exception):
+                        raise self.reply
+                    return self.reply
+                return super()._run(name, *args)
+
+        for reply, reason in (
+            (0, "token store: unexpected reply"),
+            (-1, "token store: unexpected reply"),
+            (True, "token store: unexpected reply"),
+            (b"1", "token store: unexpected reply"),
+            (None, "token store: unexpected reply"),
+            (ConnectionError("redis://:hunter2@db.internal"), "token store unavailable"),
+        ):
+            with self.subTest(reply=reply):
+                client = Lying(reply)
+                with self.assertRaises(TokenStoreError) as caught:
+                    RedisTokenStore(client).get_or_create(scope(), "NAME", "Alice")
+                self.assertEqual(reason, str(caught.exception))
+                self.assertIsNone(caught.exception.__cause__)
+                self.assertFalse([k for k in client.server.data if k.endswith((b":t", b":v"))], "nothing minted")
+
+
 class PrivacyTest(unittest.TestCase):
     def test_keys_and_fields_hold_no_raw_ids_or_values(self):
         server = FakeRedisServer()
@@ -407,7 +501,7 @@ class GatewaySubstitutionTest(unittest.TestCase):
         output = out.getvalue()
         self.assertEqual(0, code, output)
         self.assertEqual(2, output.count(": PASS"))
-        self.assertEqual({b"dlpgw:tags"}, set(server.data), "session close deleted the scope keys")
+        self.assertFalse([key for key in server.data if b":s:" in key], "session close deleted the scope keys")
 
 
 if __name__ == "__main__":
