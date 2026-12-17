@@ -227,9 +227,12 @@ real URLs out of code, shell history and logs.
 An opt-in check runs the merged `RedisTokenStore` against a real server over
 TLS. It is off by default: the live modules (`tst/live_redis.py`,
 `tst/live_redis_store.py`, `tst/live_redis_latency.py`) have no `test*` name,
-so normal test discovery never imports them, and every live test skips unless
-you opt in. The offline tests in `tst/test_live_redis_harness.py` check the
-harness itself on the fake with no network. No live run has been recorded yet.
+so normal test discovery never collects them as test modules, and every live
+test skips unless you opt in. Only `tst/live_redis_store.py` holds live tests,
+and discovery never imports it. The offline tests in
+`tst/test_live_redis_harness.py` import the other two modules (which open no
+connection and do not import redis-py) and check the harness on the fake with
+no network. No live run has been recorded yet.
 
 What it runs:
 
@@ -242,7 +245,7 @@ What it runs:
   permanent counter and tag keys; and prefix-scoped cleanup.
 - A latency probe (`python -m tst.live_redis_latency`) that prints p50, p95,
   p99, max and mean per operation, and measured round trips next to the count
-  expected from the code.
+  expected from the code (a `get_or_create` hit is 2 round trips).
 
 **Provider.** Use a free [Upstash](https://upstash.com/docs/redis/overall/pricing)
 Redis database: TLS is always on there. Redis Cloud's free plan does not offer
@@ -257,9 +260,18 @@ free database per account, 250 MB, 500K commands a month (`PING`, `HELLO` and
 `AUTH` are not counted), 10 GB bandwidth a month. Commands over the monthly
 quota return an error; nothing is charged. A free database with no requests for
 about 30 days is deleted. Adding a credit card upgrades the database to
-pay-as-you-go, so do not add one. One full run (contract, live-only
-cases and latency) is estimated at 40-55K commands, so about nine full runs fit
-in a month; check the console's real count after the first run.
+pay-as-you-go, so do not add one.
+
+**Command budget.** Counted on the in-process fake with the defaults, one full
+run (the live test module plus the latency probe with `--samples 200`) sends
+about 51K commands if the provider does not bill `MULTI` and `EXEC`, or about
+78K if it does: the test module about 33K or 52K, the probe about 18K or 26K.
+`PING`, `HELLO` and `AUTH` are not included. Every phase is bounded by call
+count, not time, so the count does not depend on round-trip time (a few
+fail-closed refusals in the race test can shift it slightly). That is about 9
+full runs a month in the first case and about 6 in the second. Whether Upstash
+bills `MULTI` and `EXEC` was not checked; read the console's real count after
+the first run.
 
 **Setup (account owner only, in your own terminal).** Never paste the URL or
 password into a chat, file, issue, commit or screenshot.
@@ -278,6 +290,9 @@ password into a chat, file, issue, commit or screenshot.
    unset DLP_REDIS_LIVE_URL DLP_REDIS_LIVE
    ```
 
+   The race test prints one line of counts (`M4: ... calls, ... fail-closed
+   refusals, ... deletes, ... tokens`); include it in the summary.
+
 4. Share only the printed summary. Optionally reset the password afterwards.
 
 **Failure behaviour.**
@@ -291,12 +306,16 @@ password into a chat, file, issue, commit or screenshot.
   adapter's fixed `TokenStoreError` text. Cleanup still runs; if it cannot reach
   the server, keys that already got the backstop expire within 15 minutes, and
   the sweep lists and removes the rest by run prefix later (the latency probe
-  prints its prefix; the host is never printed). A failed run may be repeated
+  prints its prefix). The host is never printed: the live runs hold the
+  `redis` logger at ERROR, so redis-py's warning for a server without `HELLO`
+  (which names the host and port) is not shown. A failed run may be repeated
   once; record both results.
 - In the write-against-delete race, a `get_or_create` can fail closed with
   `token store integrity check failed` (see
-  [docs/security.md](docs/security.md#known-limitations)). The race test counts
-  these refusals and fails only if a token is ever bound to two values.
+  [docs/security.md](docs/security.md#known-limitations)). The race test runs a
+  fixed 4 x 300 calls with 40 deletes paced by writer progress, counts these
+  refusals, and fails if a token is ever bound to two values or if any value
+  lacks one shared token once the deletes stop.
 
 **Data, prefixes and cleanup.** Only synthetic values are written
 (`tenant-live`, `session-<n>`, `zz-person-<n>@example.test`). Every store uses
@@ -304,8 +323,9 @@ its own prefix, `dlpv21-<UTC yyyymmddHHMM>-<8 hex>`. After each test, cleanup
 gives every key under that prefix a 15-minute backstop expiry, deletes the keys
 (including the permanent counter and tag keys) and fails if any is left.
 Cleanup never touches any other prefix. `python -m tst.live_redis sweep` lists
-keys left under any `dlpv21-*` run prefix by a killed run; `--delete` removes
-them. Do not delete while another live run is in progress.
+keys left under any `dlpv21-*` run prefix by a killed run. `--delete` removes
+only prefixes whose UTC stamp is at least 60 minutes old
+(`--min-age-minutes N` changes this), so a run in progress is kept.
 
 ## Acceptance coverage
 
