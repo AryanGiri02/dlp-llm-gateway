@@ -37,10 +37,15 @@ A tool result must follow the assistant tool call it answers, and must be a
 JSON object or array (or JSON text holding one); plain-text tool results fail
 closed until a free-text detector exists.
 
-V0 limitation: system, user and assistant free text is not scanned, so raw
-PII typed there reaches the model and, when the call has findings, the trace.
-V0 therefore does not meet F1 or AC7 for free text; the V1 free-text Detector
-must protect it through the same dry-run-then-protect flow.
+Free text: pass detector= (V1, e.g. a CompositeDetector of PatternDetector
+and PresidioDetector) to protect system, user and assistant content and
+plain-text tool results. Every text is analyzed first; only when all of it
+and all structured data validate are tokens minted, so a detector failure
+fails closed before the model or the trace. Existing placeholders are kept,
+and the same value gets the same token in text and in structured data.
+Without a detector (V0) free text is not scanned: raw PII typed there reaches
+the model and, when the call has findings, the trace, and plain-text tool
+results fail closed. V0 alone therefore does not meet F1 or AC7.
 """
 
 from __future__ import annotations
@@ -64,6 +69,8 @@ from dlp_gateway.contracts import (
     UserMessage,
     to_plain,
 )
+from dlp_gateway.detector import Detection, Detector
+from dlp_gateway.free_text import FreeTextError, FreeTextProtector
 from dlp_gateway.policy import Direction
 from dlp_gateway.protection import FieldDecider, MessageProtector, ProtectionError
 from dlp_gateway.rehydration import RehydrationError, ToolCallRehydrator
@@ -106,11 +113,18 @@ def gateway(
     policy: FieldDecider,
     store: TokenStore,
     trace_sink: TraceSink,
+    *,
+    detector: Detector | None = None,
 ) -> Wrapped:
-    """Return wrapped(messages, tools, ctx), a drop-in for model_call."""
+    """Return wrapped(messages, tools, ctx), a drop-in for model_call.
+
+    detector is optional and keyword-only, so the PDF's four positional
+    arguments keep their meaning; without it, free text is not scanned (V0).
+    """
     if not callable(model_call):
         raise GatewayError("invalid gateway configuration")
     try:
+        free_text = None if detector is None else FreeTextProtector(detector, store)
         validator = MessageProtector(policy, _DryRunStore())
         protector = MessageProtector(policy, store)
         rehydrator = ToolCallRehydrator(store)
@@ -122,8 +136,14 @@ def gateway(
         context = _context(ctx)
         scope = TokenScope.from_context(context)
         history = _normalize_messages(messages)
-        _protect_messages(history, validator, scope)
-        protected = _protect_messages(history, protector, scope)
+        plans = _plan_free_text(history, free_text)
+        keep_text = None if plans is None else (lambda index, text: text)
+        _protect_messages(history, validator, scope, keep_text)
+        protect_text = None
+        if plans is not None:
+            def protect_text(index: int, text: str) -> str:
+                return _apply_free_text(free_text, text, plans[index], scope)
+        protected = _protect_messages(history, protector, scope, protect_text)
         try:
             tools_copy = copy.deepcopy(tools)
         except Exception:
@@ -232,17 +252,61 @@ def _tool_call(item: object) -> ToolCall:
     return ToolCall(id=item["id"], name=item["name"], arguments=item["arguments"])
 
 
+def _is_free_text_result(content: object) -> bool:
+    # Text that looks like JSON must be structured; anything else is prose.
+    return isinstance(content, str) and not content.lstrip().startswith(("{", "["))
+
+
+def _free_texts(history: list[tuple[Message, frozenset[str] | None]]) -> list[tuple[int, str]]:
+    texts = []
+    for index, (item, _) in enumerate(history):
+        if isinstance(item, (SystemMessage, UserMessage)):
+            texts.append((index, item.content))
+        elif isinstance(item, AssistantMessage):
+            if item.content is not None:
+                texts.append((index, item.content))
+        elif _is_free_text_result(item.content):
+            texts.append((index, item.content))
+    return texts
+
+
+def _plan_free_text(
+    history: list[tuple[Message, frozenset[str] | None]], free_text: FreeTextProtector | None
+) -> dict[int, tuple[Detection, ...]] | None:
+    if free_text is None:
+        return None
+    plans = {}
+    for index, text in _free_texts(history):
+        try:
+            plans[index] = free_text.plan(text)
+        except FreeTextError as error:
+            raise GatewayError(f"free-text protection failed: {error.reason}") from None
+    return plans
+
+
+def _apply_free_text(
+    free_text: FreeTextProtector, text: str, spans: tuple[Detection, ...], scope: TokenScope
+) -> str:
+    try:
+        return free_text.apply(text, spans, scope).text
+    except FreeTextError as error:
+        raise GatewayError(f"free-text protection failed: {error.reason}") from None
+
+
 def _protect_messages(
     history: list[tuple[Message, frozenset[str] | None]],
     protector: MessageProtector,
     scope: TokenScope,
+    protect_text: Callable[[int, str], str] | None = None,
 ) -> list[dict[str, Any]]:
+    """Protect structured data; protect_text, when given, handles free text."""
     tool_names: dict[str, str] = {}
     protected: list[dict[str, Any]] = []
-    for item, keys in history:
+    for index, (item, keys) in enumerate(history):
         if isinstance(item, (SystemMessage, UserMessage)):
             role = "system" if isinstance(item, SystemMessage) else "user"
-            protected.append({"role": role, "content": item.content})
+            content = item.content if protect_text is None else protect_text(index, item.content)
+            protected.append({"role": role, "content": content})
         elif isinstance(item, AssistantMessage):
             calls = []
             for call in item.tool_calls:
@@ -256,7 +320,10 @@ def _protect_messages(
                 calls.append({"id": call.id, "name": call.name, "arguments": arguments})
             message: dict[str, Any] = {"role": "assistant"}
             if keys is None or "content" in keys:
-                message["content"] = item.content
+                content = item.content
+                if protect_text is not None and content is not None:
+                    content = protect_text(index, content)
+                message["content"] = content
             if (keys is None and calls) or (keys is not None and "tool_calls" in keys):
                 message["tool_calls"] = calls
             protected.append(message)
@@ -265,10 +332,13 @@ def _protect_messages(
             tool = tool_names.get(item.tool_call_id)
             if tool is None:
                 raise GatewayError("uncorrelated tool result")
-            content = _protect_structured(
-                item.content, protector, scope, tool, Direction.TOOL_RESULT,
-                "unstructured tool result",
-            )
+            if protect_text is not None and _is_free_text_result(item.content):
+                content = protect_text(index, item.content)
+            else:
+                content = _protect_structured(
+                    item.content, protector, scope, tool, Direction.TOOL_RESULT,
+                    "unstructured tool result",
+                )
             protected.append({"role": "tool", "tool_call_id": item.tool_call_id, "content": content})
     return protected
 

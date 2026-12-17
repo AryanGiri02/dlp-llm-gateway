@@ -98,14 +98,15 @@ class _CountingModel:
 class _Stack:
     """The real gateway around a counting scripted model, for one tenant/session."""
 
-    def __init__(self, store, sink, repository, tenant="tenant-a", session="session-1", model=None, actor="E-1001", cleanup=None):
+    def __init__(self, store, sink, repository, tenant="tenant-a", session="session-1", model=None, actor="E-1001", cleanup=None, detector=None):
         self.store = store
         self.sink = sink
         self.model = _CountingModel(model or scripted_model)
         self.scope = TokenScope(tenant_id=tenant, session_id=session)
         self.runs = 0
         policy = FieldPolicy.from_config(POLICY, ToolContract.from_config(CONTRACT))
-        wrapped = gateway(self.model, policy, store, sink)
+        extra = {} if detector is None else {"detector": detector}
+        wrapped = gateway(self.model, policy, store, sink, **extra)
 
         def agent_model_call(messages, tools):
             self.runs += 1
@@ -219,15 +220,37 @@ class GatewayIntegrationTest(unittest.TestCase):
         self.assertEqual(0, self.repository.applied_updates)
 
     def test_v0_free_text_remains_unprotected(self):
-        """Stage boundary: V0 does not scan user text, so F1 and AC7 are not met.
+        """Stage boundary: WITHOUT a detector (V0 mode) user text is not scanned.
 
-        The raw name reaches the model, and also the trace, because call 2
-        has structured findings and its request trace carries the user text.
-        The V1 Presidio detector commit must flip BOTH assertions.
+        The raw name reaches the model and the trace (call 2 has structured
+        findings, so its request trace carries the user text). With
+        detector=... (V1) both are protected; see the test below.
         """
         self.stack.agent.run("Please make my manager Blake Sample my emergency contact.")
         self.assertIn("Blake Sample", self.stack.model.received[0])
         self.assertIn("Blake Sample", self.stack.trace_text())
+
+    def test_v1_detector_protects_free_text_in_model_and_trace(self):
+        from types import SimpleNamespace
+
+        from dlp_gateway.detector import CompositeDetector, PatternDetector, PresidioDetector
+
+        class FakeNer:
+            def analyze(self, text, language, entities, score_threshold):
+                start = text.find("Blake Sample")
+                return [] if start < 0 else [SimpleNamespace(entity_type="PERSON", start=start, end=start + 12, score=0.9)]
+
+        detector = CompositeDetector(PatternDetector(), PresidioDetector(FakeNer()))
+        stack = _Stack(self.store, self.sink, self.repository, detector=detector)
+        result = stack.agent.run("Please make my manager Blake Sample my emergency contact.")
+        self.assertEqual("updated", result.status)
+        for seen in stack.model.received:
+            self.assertNotIn("Blake Sample", seen)
+        self.assertNotIn("Blake Sample", stack.trace_text())
+        user_text = json.loads(stack.model.received[0])[1]["content"]
+        manager_token = json.loads(stack.model.received[1])[3]["content"]["manager"]["name"]
+        self.assertEqual(f"Please make my manager {manager_token} my emergency contact.", user_text)
+        self.assertEqual("Blake Sample", self.repository.lookup("E-1001")["emergency_contact"]["name"])
 
     def test_reused_tool_call_id_is_rejected_and_session_recovers(self):
         def reusing(messages, tools):

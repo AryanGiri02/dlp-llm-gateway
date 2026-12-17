@@ -37,12 +37,14 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 __all__ = [
+    "CompositeDetector",
     "DEFAULT_ENTITY_CATEGORIES",
     "DEFAULT_SCORE_THRESHOLD",
     "Detection",
@@ -50,7 +52,9 @@ __all__ = [
     "Detector",
     "DetectorError",
     "KNOWN_GAPS",
+    "PatternDetector",
     "PresidioDetector",
+    "SYNTHETIC_PATTERNS",
 ]
 
 DEFAULT_ENTITY_CATEGORIES: Mapping[str, str] = MappingProxyType(
@@ -295,6 +299,98 @@ def _merge(spans: list[tuple[int, int, float, str]]) -> tuple[Detection, ...]:
             group = merged[-1]
             group[1] = max(group[1], end)
             group[2] = max(group[2], rank)
+        else:
+            merged.append([start, end, rank])
+    return tuple(Detection(start, end, rank[2]) for start, end, rank in merged)
+
+
+SYNTHETIC_PATTERNS: tuple[tuple[str, str], ...] = (
+    # Local regexes for formats Presidio misses (see KNOWN_GAPS), including the
+    # project's synthetic data. Email is generic so .test domains are covered.
+    ("EMAIL", r"(?<![\w.%+-])[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+              r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"),
+    ("PHONE", r"(?<![\w+])\+1-555-\d{4}(?!\d)"),
+    ("GOV_ID", r"(?<![\w-])000-\d{2}-\d{4}(?![\w-])"),
+    ("SYS_ID", r"(?<![\w-])E-\d{4}(?![\w-])"),
+)
+"""(category, regex) pairs used by PatternDetector by default."""
+
+
+class PatternDetector:
+    """Deterministic regex detector; local, no model and no network."""
+
+    def __init__(self, patterns: Sequence[tuple[str, str]] = SYNTHETIC_PATTERNS) -> None:
+        compiled = []
+        try:
+            for category, pattern in patterns:
+                if category not in _CATEGORIES or not isinstance(pattern, str) or not pattern:
+                    raise DetectorError("invalid detector configuration")
+                compiled.append((category, re.compile(pattern)))
+        except (TypeError, ValueError, re.error):
+            raise DetectorError("invalid detector configuration") from None
+        if not compiled:
+            raise DetectorError("invalid detector configuration")
+        self._patterns = tuple(compiled)
+
+    def __repr__(self) -> str:
+        return f"PatternDetector(patterns={len(self._patterns)})"
+
+    def detect(self, text: str) -> DetectionResult:
+        if not isinstance(text, str):
+            raise DetectorError("text: expected a string")
+        groups = [
+            [Detection(m.start(), m.end(), category) for m in regex.finditer(text) if m.end() > m.start()]
+            for category, regex in self._patterns
+        ]
+        return DetectionResult(text_length=len(text), detections=merge_detections(groups))
+
+
+class CompositeDetector:
+    """Runs several detectors and merges their spans without overlaps."""
+
+    def __init__(self, *detectors: Detector) -> None:
+        if not detectors or not all(isinstance(d, Detector) for d in detectors):
+            raise DetectorError("invalid detector configuration")
+        self._detectors = detectors
+
+    def __repr__(self) -> str:
+        return f"CompositeDetector(detectors={len(self._detectors)})"
+
+    def detect(self, text: str) -> DetectionResult:
+        if not isinstance(text, str):
+            raise DetectorError("text: expected a string")
+        groups = []
+        for detector in self._detectors:
+            try:
+                result = detector.detect(text)
+            except DetectorError:
+                raise
+            except Exception:
+                raise DetectorError("analyzer failure") from None
+            if not isinstance(result, DetectionResult) or result.text_length != len(text):
+                raise DetectorError("malformed analyzer result")
+            groups.append(list(result.detections))
+        return DetectionResult(text_length=len(text), detections=merge_detections(groups))
+
+
+def merge_detections(groups: Sequence[Sequence[Detection]]) -> tuple[Detection, ...]:
+    """Union overlapping spans from ordered groups into non-overlapping ones.
+
+    A merged span covers every member and takes the category of its longest
+    member; on a tie the earlier group wins. The result is ordered by offset
+    and does not depend on the order of detections within a group.
+    """
+    members = sorted(
+        (d.start, d.end, index, d.category)
+        for index, group in enumerate(groups)
+        for d in group
+    )
+    merged: list[list[Any]] = []
+    for start, end, index, category in members:
+        rank = (end - start, -index, category)
+        if merged and start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+            merged[-1][2] = max(merged[-1][2], rank)
         else:
             merged.append([start, end, rank])
     return tuple(Detection(start, end, rank[2]) for start, end, rank in merged)

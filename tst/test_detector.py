@@ -9,6 +9,8 @@ from unittest import mock
 
 from dlp_gateway.detector import (
     DEFAULT_ENTITY_CATEGORIES,
+    CompositeDetector,
+    PatternDetector,
     Detection,
     DetectionResult,
     Detector,
@@ -204,6 +206,73 @@ class SafeFailureTest(unittest.TestCase):
             "detector unavailable: install presidio-analyzer and the spaCy model en_core_web_sm", caught.exception.reason
         )
         self.assertIsNone(caught.exception.__cause__)
+
+
+class PatternDetectorTest(unittest.TestCase):
+    def found(self, text, detector=None):
+        return [(d.category, text[d.start : d.end]) for d in (detector or PatternDetector()).detect(text).detections]
+
+    def test_synthetic_formats_presidio_misses_are_found(self):
+        text = "Mail avery.example@hr.test or +1-555-0142; SSN 000-12-3456; employee E-1001."
+        self.assertEqual(
+            [("EMAIL", "avery.example@hr.test"), ("PHONE", "+1-555-0142"), ("GOV_ID", "000-12-3456"), ("SYS_ID", "E-1001")],
+            self.found(text),
+        )
+
+    def test_near_misses_are_not_found(self):
+        for text in ("E-10011", "XE-1001", "1000-12-3456", "000-12-34567", "+1-555-01234", "1+1-555-0142", "foo@bar", "@hr.test", "e-1001"):
+            with self.subTest(text=text):
+                self.assertEqual([], self.found(text))
+
+    def test_sentence_punctuation_is_not_captured(self):
+        self.assertEqual([("EMAIL", "a.b@hr.test")], self.found("Write to a.b@hr.test."))
+        self.assertEqual([("SYS_ID", "E-1001")], self.found("(E-1001)"))
+
+    def test_custom_and_invalid_patterns(self):
+        detector = PatternDetector((("SYS_ID", r"EMP\d{3}"),))
+        self.assertEqual([("SYS_ID", "EMP123")], self.found("id EMP123", detector))
+        for patterns in ((), (("PERSON", "x"),), (("NAME", "("),), (("NAME", ""),), ("bad",)):
+            with self.subTest(patterns=patterns):
+                with self.assertRaises(DetectorError) as caught:
+                    PatternDetector(patterns)
+                self.assertEqual("invalid detector configuration", caught.exception.reason)
+        with self.assertRaises(DetectorError):
+            PatternDetector().detect(None)
+
+
+class CompositeDetectorTest(unittest.TestCase):
+    def test_merges_patterns_and_presidio_without_overlap(self):
+        text = "Ask Avery Example at avery.example@hr.test"
+        name = _find(text, "Avery Example")
+        presidio = PresidioDetector(_FakeAnalyzer([_hit("PERSON", *name), _hit("PERSON", *_find(text, "avery.example"))]))
+        result = CompositeDetector(PatternDetector(), presidio).detect(text)
+        self.assertEqual((Detection(*name, "NAME"), Detection(*_find(text, "avery.example@hr.test"), "EMAIL")), result.detections)
+
+    def test_tie_goes_to_the_earlier_detector_and_order_is_stable(self):
+        first = PresidioDetector(_FakeAnalyzer([_hit("PERSON", 0, 6)]))
+        second = PresidioDetector(_FakeAnalyzer([_hit("EMAIL_ADDRESS", 0, 6)]))
+        self.assertEqual("NAME", CompositeDetector(first, second).detect("abcdef").detections[0].category)
+        self.assertEqual("EMAIL", CompositeDetector(second, first).detect("abcdef").detections[0].category)
+
+    def test_failures_are_safe_and_configuration_checked(self):
+        class Raising:
+            def detect(self, text):
+                raise RuntimeError(f"boom {text}")
+
+        class WrongLength:
+            def detect(self, text):
+                return DetectionResult(text_length=len(text) + 1)
+
+        for detector, reason in ((Raising(), "analyzer failure"), (WrongLength(), "malformed analyzer result")):
+            with self.subTest(reason=reason):
+                with self.assertRaises(DetectorError) as caught:
+                    CompositeDetector(PatternDetector(), detector).detect(f"hi {NAME}")
+                self.assertEqual(reason, caught.exception.reason)
+                self.assertNotIn(NAME, str(caught.exception))
+        for args in ((), (object(),)):
+            with self.subTest(args=args):
+                with self.assertRaises(DetectorError):
+                    CompositeDetector(*args)
 
 
 class PrivacyDefaultsTest(unittest.TestCase):
