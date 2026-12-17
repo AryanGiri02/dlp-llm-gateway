@@ -219,7 +219,93 @@ real URLs out of code, shell history and logs.
   and its fake are checked only against redis-py's default protocol.
 - **Evidence:** the shared store contract, races and expiry tests run against an
   in-process fake that models redis-py 8.2.1 reply types and signatures; no
-  real server or multi-process run is part of this repository's evidence.
+  real server or multi-process run is part of this repository's evidence. An
+  opt-in live check (next section) exists, but no live run has been recorded.
+
+## Optional: live Redis check
+
+An opt-in check runs the merged `RedisTokenStore` against a real server over
+TLS. It is off by default: the live modules (`tst/live_redis.py`,
+`tst/live_redis_store.py`, `tst/live_redis_latency.py`) have no `test*` name,
+so normal test discovery never imports them, and every live test skips unless
+you opt in. The offline tests in `tst/test_live_redis_harness.py` check the
+harness itself on the fake with no network. No live run has been recorded yet.
+
+What it runs:
+
+- All seven shared `TokenStore` contract mixins, without expiry and with
+  `idle_ttl_ms=60000` (52 tests), each store built through `from_url`.
+- Live-only cases: TLS settings before the first command; `redis://` and
+  certificate-check-off URLs refused before any socket; a wrong password
+  failing closed with no host or password in the error, traceback or DEBUG
+  logs; races between separate instances; idle expiry with a 2-second TTL; the
+  permanent counter and tag keys; and prefix-scoped cleanup.
+- A latency probe (`python -m tst.live_redis_latency`) that prints p50, p95,
+  p99, max and mean per operation, and measured round trips next to the count
+  expected from the code.
+
+**Provider.** Use a free [Upstash](https://upstash.com/docs/redis/overall/pricing)
+Redis database: TLS is always on there. Redis Cloud's free plan does not offer
+TLS, and this check refuses anything but `rediss://`. Upstash is a
+Redis-compatible service, not Redis itself, so a pass shows the adapter works on
+a hosted Redis-compatible service over TLS. A local Valkey or Redis server with
+TLS on `127.0.0.1` is the fallback for telling an adapter bug from a provider
+difference; pass its private CA with `?ssl_ca_certs=<path>`.
+
+**Free-tier limits** (Upstash pricing and FAQ pages, read 2026-12-18): one
+free database per account, 250 MB, 500K commands a month (`PING`, `HELLO` and
+`AUTH` are not counted), 10 GB bandwidth a month. Commands over the monthly
+quota return an error; nothing is charged. A free database with no requests for
+about 30 days is deleted. Adding a credit card upgrades the database to
+pay-as-you-go, so do not add one. One full run (contract, live-only
+cases and latency) is estimated at 40-55K commands, so about nine full runs fit
+in a month; check the console's real count after the first run.
+
+**Setup (account owner only, in your own terminal).** Never paste the URL or
+password into a chat, file, issue, commit or screenshot.
+
+1. Sign up at the Upstash console without a card. Create one Regional Redis
+   database for this check only, with no read regions and eviction off
+   (eviction could drop the permanent counter keys).
+2. Copy its TCP TLS URL (`rediss://...`).
+3. Read it without echo or shell history, opt in and run:
+
+   ```bash
+   read -rs DLP_REDIS_LIVE_URL && export DLP_REDIS_LIVE_URL DLP_REDIS_LIVE=1
+   PYTHONPATH=src:. python -m unittest -v tst.live_redis_store
+   PYTHONPATH=src:. python -m tst.live_redis_latency --samples 200
+   PYTHONPATH=src:. python -m tst.live_redis sweep
+   unset DLP_REDIS_LIVE_URL DLP_REDIS_LIVE
+   ```
+
+4. Share only the printed summary. Optionally reset the password afterwards.
+
+**Failure behaviour.**
+
+- Not opted in (`DLP_REDIS_LIVE` unset, empty or `0`): every live test skips
+  with one fixed reason and nothing connects.
+- Opted in but misconfigured (any other flag value, no URL, a URL that is not
+  `rediss://`, or no `redis` package): the run errors with fixed text instead of
+  skipping, so it can never pass silently.
+- Server unreachable, wrong password or quota exceeded: tests fail with the
+  adapter's fixed `TokenStoreError` text. Cleanup still runs; if it cannot reach
+  the server, keys that already got the backstop expire within 15 minutes, and
+  the sweep lists and removes the rest by run prefix later (the latency probe
+  prints its prefix; the host is never printed). A failed run may be repeated
+  once; record both results.
+- In the write-against-delete race, a `get_or_create` can fail closed with
+  `token store integrity check failed` (see
+  [docs/security.md](docs/security.md#known-limitations)). The race test counts
+  these refusals and fails only if a token is ever bound to two values.
+
+**Data, prefixes and cleanup.** Only synthetic values are written
+(`tenant-live`, `session-<n>`, `zz-person-<n>@example.test`). Every store uses
+its own prefix, `dlpv21-<UTC yyyymmddHHMM>-<8 hex>`. After each test, cleanup
+gives every key under that prefix a 15-minute backstop expiry, deletes the keys
+(including the permanent counter and tag keys) and fails if any is left.
+Cleanup never touches any other prefix. `python -m tst.live_redis sweep` lists
+keys left under any `dlpv21-*` run prefix by a killed run; `--delete` removes
+them. Do not delete while another live run is in progress.
 
 ## Acceptance coverage
 
