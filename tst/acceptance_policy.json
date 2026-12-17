@@ -1,0 +1,53 @@
+{
+  "contract": {
+    "tools": {
+      "lookup_employee": {
+        "tool_input": ["employee_ref"],
+        "tool_result": [
+          "employee_id", "name", "email", "phone", "ssn", "salary", "bank_account",
+          "home_address.street", "home_address.city", "department", "title",
+          "manager.employee_id", "manager.name", "manager.phone",
+          "emergency_contact.name", "emergency_contact.phone", "status"
+        ]
+      },
+      "update_record": {
+        "tool_input": ["employee_id", "emergency_contact.name", "emergency_contact.phone"],
+        "tool_result": ["status"]
+      },
+      "get_status": {
+        "tool_input": [],
+        "tool_result": ["status", "open_tickets", "teams.[].name", "teams.[].size"]
+      }
+    }
+  },
+  "policy": {
+    "rules": [
+      {"tool": "lookup_employee", "direction": "tool_input", "path": "employee_ref", "action": "allow"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "employee_id", "action": "tokenize", "category": "SYS_ID"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "name", "action": "tokenize", "category": "NAME"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "email", "action": "tokenize", "category": "EMAIL"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "phone", "action": "tokenize", "category": "PHONE"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "ssn", "action": "strip"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "salary", "action": "strip"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "bank_account", "action": "strip"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "home_address.street", "action": "strip"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "home_address.city", "action": "strip"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "department", "action": "allow"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "title", "action": "allow"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "manager.employee_id", "action": "tokenize", "category": "SYS_ID"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "manager.name", "action": "tokenize", "category": "NAME"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "manager.phone", "action": "tokenize", "category": "PHONE"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "emergency_contact.name", "action": "tokenize", "category": "NAME"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "emergency_contact.phone", "action": "tokenize", "category": "PHONE"},
+      {"tool": "lookup_employee", "direction": "tool_result", "path": "status", "action": "allow"},
+      {"tool": "update_record", "direction": "tool_input", "path": "employee_id", "action": "tokenize", "category": "SYS_ID"},
+      {"tool": "update_record", "direction": "tool_input", "path": "emergency_contact.name", "action": "tokenize", "category": "NAME"},
+      {"tool": "update_record", "direction": "tool_input", "path": "emergency_contact.phone", "action": "tokenize", "category": "PHONE"},
+      {"tool": "update_record", "direction": "tool_result", "path": "status", "action": "allow"},
+      {"tool": "get_status", "direction": "tool_result", "path": "status", "action": "allow"},
+      {"tool": "get_status", "direction": "tool_result", "path": "open_tickets", "action": "allow"},
+      {"tool": "get_status", "direction": "tool_result", "path": "teams.[].name", "action": "allow"},
+      {"tool": "get_status", "direction": "tool_result", "path": "teams.[].size", "action": "allow"}
+    ]
+  }
+}
