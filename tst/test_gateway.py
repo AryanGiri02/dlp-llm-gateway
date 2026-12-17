@@ -2,6 +2,7 @@ import copy
 import importlib.util
 import json
 import logging
+import os
 import re
 import socket
 import unittest
@@ -754,6 +755,82 @@ class FreeTextGatewayTest(_GatewayTestCase):
             gateway(_FakeModel(lambda m: {}), self.policy, self.store, self.sink, _v1_detector())
 
 
+ACCEPTANCE_POLICY = os.path.join(os.path.dirname(__file__), "acceptance_policy.json")
+CONTACT_TEXT = "Update my contact: avery.example@hr.test, phone +1-555-0177, SSN 000-00-1001, id E-1001."
+CONTACT_SENT = re.compile(
+    r"^Update my contact: \[EMAIL_1_\w{6}\], phone \[PHONE_\d_\w{6}\], SSN \[GOV_ID_1_\w{6}\], id \[SYS_ID_\d_\w{6}\]\.$"
+)
+CONTACT_FRAGMENTS = ("avery", "example", "hr.test", "555", "0177", "000-00", "1001")
+
+
+def _acceptance_policy():
+    with open(ACCEPTANCE_POLICY, encoding="utf-8") as handle:
+        config = json.load(handle)
+    return FieldPolicy.from_config(config["policy"], ToolContract.from_config(config["contract"]))
+
+
+def _assert_contact_whole(case, seen, trace):
+    case.assertRegex(json.loads(seen)[0]["content"], CONTACT_SENT)
+    for raw in CONTACT_FRAGMENTS:
+        case.assertNotIn(raw, seen)
+        case.assertNotIn(raw, trace)
+
+
+def _lookup(call_id, record):
+    return [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "name": "lookup_employee", "arguments": {"employee_ref": "me"}}]},
+        {"role": "tool", "tool_call_id": call_id, "content": record},
+    ]
+
+
+class KnownValueRegressionTest(_GatewayTestCase):
+    """Short, punctuation-only or blank tokenized values never split detected
+    values or existing placeholders, in the same call or a later turn."""
+
+    def setUp(self):
+        super().setUp()
+        self.policy = _acceptance_policy()
+
+    def detector(self):
+        return CompositeDetector(PatternDetector(), ContactNameDetector())
+
+    def send(self, history, store=None, sink=None, run_id="run-1", detector=None):
+        model = _FakeModel(lambda m: {"content": "ok", "tool_calls": []})
+        self.wrap(model, store=store, sink=sink, detector=detector or self.detector())(history, TOOLS, {**CTX, "run_id": run_id})
+        return model.received[0][0]
+
+    def test_short_and_punctuation_tool_values_do_not_split_contact_values(self):
+        for record in (None, {"phone": "-", "status": "Active"}, {"phone": ".", "status": "Active"}, {"employee_id": "1001", "status": "Active"}):
+            with self.subTest(record=record):
+                store, sink = InMemoryTokenStore(), InMemoryTraceSink()
+                history = [{"role": "user", "content": CONTACT_TEXT}] + ([] if record is None else _lookup("c1", record))
+                seen = self.send(history, store, sink)
+                _assert_contact_whole(self, seen, self.trace_text(sink))
+
+    def test_short_and_punctuation_values_from_earlier_turns_do_not_split_contact_values(self):
+        store, sink = InMemoryTokenStore(), InMemoryTraceSink()
+        self.send(_lookup("c1", {"phone": "-", "employee_id": "1001", "manager": {"phone": "."}}), store, sink)
+        seen = self.send([{"role": "user", "content": CONTACT_TEXT}], store, sink, run_id="run-2")
+        _assert_contact_whole(self, seen, self.trace_text(sink))
+
+    def test_blank_tool_value_keeps_free_text_spaces(self):
+        text = "Please make my manager my emergency contact."
+        seen = self.send([{"role": "user", "content": text}] + _lookup("c1", {"name": " ", "status": "Active"}))
+        self.assertEqual(text, json.loads(seen)[0]["content"])
+
+    def test_blank_tool_value_keeps_existing_placeholders_across_turns(self):
+        store = InMemoryTokenStore()
+        first = self.send([{"role": "user", "content": "hi"}] + _lookup("c1", {"name": "Blake Sample", "status": "Active"}), store)
+        token = json.loads(first)[2]["content"]["name"]
+        self.assertRegex(token, r"^\[NAME_1_\w{6}\]$")
+        history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": f"Set {token} as contact"}]
+        seen = self.send(history + _lookup("c2", {"name": " ", "status": "Active"}), store, run_id="run-2")
+        self.assertEqual(f"Set {token} as contact", json.loads(seen)[1]["content"])
+        scope = TokenScope(TENANT, SESSION)
+        self.assertEqual([("NAME", " "), ("NAME", "Blake Sample")], sorted(store.known_values(scope)))
+        self.assertEqual("Blake Sample", store.resolve(scope, token))
+
+
 @unittest.skipUnless(importlib.util.find_spec("presidio_analyzer"), "presidio-analyzer not installed")
 class RealPresidioGatewaySmokeTest(_GatewayTestCase):
     """F1 canary with the real local engine: an unseen capitalized name plus
@@ -821,6 +898,16 @@ class RealPresidioGatewaySmokeTest(_GatewayTestCase):
         self.wrap(model, detector=detector)(later, TOOLS, {**CTX, "run_id": "run-2"})
         self.assertNotIn("Blake Sample", model.received[0][0])
         self.assertNotIn("Blake Sample", self.trace_text())
+
+    def test_short_and_punctuation_values_do_not_split_contact_values_real_presidio(self):
+        detector = CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector.from_spacy_model())
+        for record in ({"phone": "-", "status": "Active"}, {"phone": ".", "status": "Active"}, {"employee_id": "1001", "status": "Active"}):
+            with self.subTest(record=record):
+                store, sink = InMemoryTokenStore(), InMemoryTraceSink()
+                model = _FakeModel(lambda m: {"content": "ok", "tool_calls": []})
+                wrapped = self.wrap(model, store=store, sink=sink, policy=_acceptance_policy(), detector=detector)
+                wrapped([{"role": "user", "content": CONTACT_TEXT}] + _lookup("c1", record), TOOLS, CTX)
+                _assert_contact_whole(self, model.received[0][0], self.trace_text(sink))
 
 
 class FailClosedTest(_GatewayTestCase):

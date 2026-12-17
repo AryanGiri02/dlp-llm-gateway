@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from dlp_gateway.detector import CompositeDetector, Detection, DetectionResult, PatternDetector, PresidioDetector
 from dlp_gateway.free_text import FreeTextError, FreeTextProtector, FreeTextResult
-from dlp_gateway.store import InMemoryTokenStore, TokenScope
+from dlp_gateway.store import InMemoryTokenStore, TokenScope, find_tokens
 
 NAME = "Zyx Quorvath"
 EMAIL = "zyx.quorvath@hr.test"
@@ -228,8 +228,9 @@ class KnownValueSweepTest(unittest.TestCase):
                 result = self.protect(text)
                 self.assertEqual(expected, result.text)
                 self.assertEqual({"NAME": 1}, dict(result.category_counts))
-        # The detector saw the known value blanked out, never the raw name.
-        self.assertEqual("Employee " + " " * 12 + " not found.", self.detector.seen[0])
+        # The local detector sees known values as they are, so they cannot
+        # split a longer value it would detect; only placeholders are blanked.
+        self.assertEqual("Employee Blake Sample not found.", self.detector.seen[0])
 
     def test_multiple_values_longest_first_and_word_boundaries(self):
         blake = self.store.inner.get_or_create(self.scope, "NAME", "Blake")
@@ -279,6 +280,80 @@ class KnownValueSweepTest(unittest.TestCase):
     def test_placeholders_containing_value_text_stay_opaque(self):
         weird = self.store.inner.get_or_create(self.scope, "SYS_ID", "AAAAAA")
         self.assertEqual("See [NAME_1_AAAAAA] and " + weird, self.protect("See [NAME_1_AAAAAA] and AAAAAA").text)
+
+    def test_values_without_letters_or_digits_are_not_swept(self):
+        for value in ("-", ".", " ", "  ", "\t", "--", "()"):
+            self.store.inner.get_or_create(self.scope, "PHONE", value)
+        text = "Set [NAME_1_ZZZZZZ] as contact - call (soon). Done.\tOK"
+        self.assertEqual(text, self.protect(text).text)
+        self.assertEqual((), self.protector.plan(text, self.scope, [("NAME", " "), ("NAME", ".")]))
+
+    def test_known_value_matches_never_overlap_placeholders(self):
+        # "a", the blanked placeholder plus its two spaces, then "b".
+        self.store.inner.get_or_create(self.scope, "NAME", "a" + " " * 17 + "b")
+        text = "a [NAME_1_ZZZZZZ] b"
+        self.assertEqual(text, self.protect(text).text)
+
+
+class _SyntheticPatterns:
+    """Local pattern detector only, as the offline demo's regex layer."""
+
+    def __init__(self):
+        self.inner = PatternDetector()
+        self.seen = []
+
+    def detect(self, text):
+        self.seen.append(text)
+        return self.inner.detect(text)
+
+
+class KnownValueOverlapTest(unittest.TestCase):
+    """A known value inside a longer detected value never splits it."""
+
+    TEXT = "Update my contact: avery.example@hr.test, phone +1-555-0177, SSN 000-00-1001, id E-1001."
+
+    def setUp(self):
+        self.store = _SpyStore()
+        self.detector = _SyntheticPatterns()
+        self.protector = FreeTextProtector(self.detector, self.store)
+        self.scope = TokenScope(tenant_id=TENANT, session_id=SESSION)
+
+    def protect(self, text=None):
+        return self.protector.protect(text or self.TEXT, self.scope).text
+
+    def assert_whole_values(self, result):
+        self.assertRegex(
+            result,
+            r"^Update my contact: \[EMAIL_\d+_\w{6}\], phone \[PHONE_\d+_\w{6}\], "
+            r"SSN \[GOV_ID_\d+_\w{6}\], id \[SYS_ID_\d+_\w{6}\]\.$",
+        )
+        for raw in ("avery", "example", "hr.test", "555", "0177", "000-00", "1001"):
+            self.assertNotIn(raw, result)
+
+    def test_punctuation_known_values_do_not_split_detected_values(self):
+        for filler in ("-", "."):
+            with self.subTest(filler=filler):
+                self.store.inner.get_or_create(self.scope, "PHONE", filler)
+                self.assert_whole_values(self.protect())
+                self.assertEqual(self.TEXT, self.detector.seen[-1])
+
+    def test_short_number_inside_ssn_and_id_takes_the_longer_category(self):
+        short = self.store.inner.get_or_create(self.scope, "SYS_ID", "1001")
+        result = self.protect()
+        self.assert_whole_values(result)
+        self.assertNotIn(short, result)
+        gov_id = find_tokens(result)[2]
+        self.assertEqual("000-00-1001", self.store.resolve(self.scope, gov_id))
+        # Standing alone, the short known value still reuses its token.
+        self.assertEqual(f"ticket {short} is open", self.protect("ticket 1001 is open"))
+
+    def test_longer_known_value_wins_over_shorter_detection(self):
+        known = self.store.inner.get_or_create(self.scope, "NAME", "Avery Example E-1001")
+        self.assertEqual(f"call {known} today", self.protect("call Avery Example E-1001 today"))
+
+    def test_equal_spans_keep_the_known_category(self):
+        known = self.store.inner.get_or_create(self.scope, "NAME", "E-1001")
+        self.assertEqual(f"id {known}.", self.protect("id E-1001."))
 
 
 if __name__ == "__main__":

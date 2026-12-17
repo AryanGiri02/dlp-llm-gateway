@@ -7,15 +7,21 @@ and any detection is clipped around them. Tokens are minted in reading order
 and spans replaced right to left, so earlier offsets stay valid. The same value in the same scope and category gets
 the same token as in structured data.
 
-Before any detector runs, a known-value sweep finds values the scope has
-already tokenized (TokenStore.known_values, optionally plus values the caller
-is about to tokenize) as exact literals: no case folding or fuzzy matching,
-longest value first, and a match must not continue an alphanumeric word at
-either end ("Blake Sample" does not match inside "Blake Samples"). Those spans
-keep their stored category and are blanked before the external detectors run,
-so a name Presidio misses is still caught once the scope has seen it, and
-other scopes' values are never consulted. Detector spans are clipped around
-known spans and placeholders.
+A known-value sweep also finds values the scope has already tokenized
+(TokenStore.known_values, optionally plus values the caller is about to
+tokenize) as exact literals: no case folding or fuzzy matching, longest value
+first, and a match must not continue an alphanumeric word at either end
+("Blake Sample" does not match inside "Blake Samples"). Values with no letter
+or digit (such as "-", "." or " ") are never swept, and a match never overlaps
+a placeholder. So a name Presidio misses is still caught once the scope has
+seen it, and other scopes' values are never consulted.
+
+The detectors see the text with only placeholders blanked, never with known
+values removed, so a known value inside a longer sensitive value (a "1001"
+inside an SSN) cannot split it. Detector spans are clipped around
+placeholders, then merged with known spans: overlapping spans become one span
+with the category of the longest member, and on a tie the known value's
+stored category wins.
 
 Detection and replacement are separate steps (plan, then apply) so a caller
 can detect everything first and mint tokens only once all text is known good.
@@ -29,7 +35,13 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from dlp_gateway.detector import Detection, DetectionResult, Detector, DetectorError
+from dlp_gateway.detector import (
+    Detection,
+    DetectionResult,
+    Detector,
+    DetectorError,
+    merge_detections,
+)
 from dlp_gateway.store import TOKEN_PATTERN, TokenScope, TokenStore
 
 __all__ = ["FreeTextError", "FreeTextProtector", "FreeTextResult"]
@@ -79,19 +91,19 @@ class FreeTextProtector:
             return ()
         placeholders = [(m.start(), m.end()) for m in TOKEN_PATTERN.finditer(text)]
         masked = _blank(text, placeholders)
-        known = _known_spans(masked, self._known(scope, extra_known))
-        masked = _blank(masked, [(d.start, d.end) for d in known])
+        known = _known_spans(masked, self._known(scope, extra_known), placeholders)
         try:
             result = self._detector.detect(masked)
         except Exception:
             raise FreeTextError("detector failure") from None
         if not isinstance(result, DetectionResult) or result.text_length != len(text):
             raise FreeTextError("malformed detection")
-        blocked = placeholders + [(d.start, d.end) for d in known]
-        spans = list(known)
+        detected = []
         for detection in result.detections:
-            spans.extend(_outside(detection, blocked, text))
-        return tuple(sorted(spans, key=lambda d: d.start))
+            detected.extend(_outside(detection, placeholders, text))
+        # Spans on either side of a placeholder never overlap each other, so a
+        # merged span cannot cover a placeholder.
+        return merge_detections([known, detected])
 
     def _known(
         self, scope: TokenScope, extra: Iterable[tuple[str, str]]
@@ -108,7 +120,9 @@ class FreeTextProtector:
             ):
                 raise FreeTextError("token store failure")
         # Longest value first, then category and value, for a stable result.
-        unique = {(category, value) for category, value in pairs if value}
+        # A value with no letter or digit ("-", ".", " ") would match inside
+        # unrelated text, so it is never swept.
+        unique = {(category, value) for category, value in pairs if any(c.isalnum() for c in value)}
         return sorted(unique, key=lambda pair: (-len(pair[1]), pair[0], pair[1]))
 
     def apply(
@@ -155,8 +169,13 @@ def _blank(text: str, ranges: list[tuple[int, int]]) -> str:
     return text
 
 
-def _known_spans(masked: str, known: list[tuple[str, str]]) -> list[Detection]:
+def _known_spans(
+    masked: str, known: list[tuple[str, str]], placeholders: list[tuple[int, int]]
+) -> list[Detection]:
     """Find exact known values in masked text; earlier (longer) values win.
+
+    A match overlapping a placeholder range is skipped, so placeholders stay
+    exactly as they are.
 
     Pairs whose category is not a detection category (a custom policy
     category) are skipped, so they rely on the detectors as before.
@@ -170,8 +189,10 @@ def _known_spans(masked: str, known: list[tuple[str, str]]) -> list[Detection]:
         start = masked.find(value)
         while start != -1:
             end = start + len(value)
-            if _at_boundary(masked, start, end) and not any(
-                start < other.end and other.start < end for other in claimed
+            if (
+                _at_boundary(masked, start, end)
+                and not any(start < p_end and p_start < end for p_start, p_end in placeholders)
+                and not any(start < other.end and other.start < end for other in claimed)
             ):
                 claimed.append(Detection(start, end, category))
             start = masked.find(value, start + 1)
