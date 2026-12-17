@@ -172,9 +172,61 @@ class StrictFailureTest(_RehydrationTestCase):
                 self.assert_aborts({"name": f"see {text}"}, "malformed token")
                 self.assert_aborts(f"see {text}", "malformed token")
 
-    def test_ordinary_brackets_are_not_tokens(self):
-        args = {"note": "[x] [1] [] [ NAME_1_AAAAAA ] [NAME] a[b]c"}
-        self.assertEqual(args, to_plain(self.rehydrate(args).arguments))
+    def test_ordinary_brackets_and_prose_are_not_tokens(self):
+        for text in (
+            "[x] [1] [] [NAME] a[b]c",
+            "Call 2 people at Room 12 Tower1",
+            "E-1001 and Q4_2026 plan",
+            "NAME_1 or NAME_1_AAAAA or NAME_1_AAAAAAA",
+        ):
+            with self.subTest(text=text):
+                args = {"note": text}
+                self.assertEqual(args, to_plain(self.rehydrate(args).arguments))
+                self.assertEqual(text, self.rehydrate(text).arguments)
+
+    def test_near_token_variants_abort_in_every_argument_shape(self):
+        variants = (
+            "NAME_1_AAAAAA",
+            "[NAME_1_AAAAAA_X]",
+            "[NAME_1_AAAAAA",
+            "[NAME_1_AAAAAA ]",
+            "[ NAME_1_AAAAAA ]",
+            "[NAME-1-AAAAAA]",
+            "(NAME_1_AAAAAA)",
+            "\uff3bNAME_1_AAAAAA\uff3d",
+            "name_1_aaaaaa",
+            "Name-1-AaAaAa",
+            "{NAME_1_AAAAAA}",
+            "[NAME_1_AAAAAA]X_1_BBBBBB",
+        )
+        for variant in variants:
+            for label, arguments in (
+                ("mapping", {"name": f"x {variant} y"}),
+                ("list", {"names": ["ok", variant]}),
+                ("text", f"x {variant} y"),
+                ("json", json.dumps({"name": variant})),
+            ):
+                with self.subTest(variant=variant, shape=label):
+                    self.assert_aborts(arguments, "malformed token")
+
+    def test_exact_token_next_to_text_still_resolves(self):
+        result = self.rehydrate({"n": f"x{self.name}y {self.name}_1_x"})
+        self.assertEqual(f"x{NAME}y {NAME}_1_x", result.arguments["n"])
+
+    def test_duplicate_json_keys_abort(self):
+        for raw in (
+            '{"name": "[NAME_9_AAAAAA]", "name": "ok"}',
+            '{"name": "[NAME_1]", "name": "ok"}',
+            '{"name": "first", "name": "' + self.name + '"}',
+            '{"a": {"k": 1, "k": 2}}',
+            '[{"k": "ok", "k": "ok"}]',
+        ):
+            with self.subTest(raw=raw):
+                self.assert_aborts(raw, "duplicate key")
+        self.assert_aborts({"payload": '{"k": 1, "k": 2}'}, "duplicate key")
+
+    def test_overflowing_json_number_fails_closed(self):
+        self.assert_aborts('{"x": 1e400}', "not a JSON value")
 
     def test_mixed_resolved_and_unresolved_is_all_or_nothing(self):
         spy = _SpyStore({self.name: NAME})
@@ -215,6 +267,47 @@ class StrictFailureTest(_RehydrationTestCase):
         self.assert_aborts(very_deep, "nesting too deep")
         at_limit = "[" * (MAX_JSON_DEPTH - 1) + json.dumps(self.name) + "]" * (MAX_JSON_DEPTH - 1)
         self.assertIn(NAME, self.rehydrate(at_limit).arguments)
+
+
+class NestedJsonStringTest(_RehydrationTestCase):
+    def test_nested_json_object_string_is_escaped(self):
+        args = {"payload": json.dumps({"n": self.tricky, "k": 1})}
+        result = self.rehydrate(args)
+        self.assertIsInstance(result.arguments["payload"], str)
+        self.assertEqual({"n": TRICKY, "k": 1}, json.loads(result.arguments["payload"]))
+
+    def test_stored_value_cannot_inject_fields(self):
+        injected = 'x", "salary": "999'
+        token = self.store.get_or_create(self.scope, "NAME", injected)
+        for payload in (json.dumps({"n": token}), '{"n": "' + token + '"}'):
+            with self.subTest(payload=payload):
+                result = self.rehydrate({"payload": payload})
+                self.assertEqual({"n": injected}, json.loads(result.arguments["payload"]))
+        listed = self.rehydrate({"list": [json.dumps([token])]})
+        self.assertEqual([injected], json.loads(listed.arguments["list"][0]))
+
+    def test_backslash_value_in_nested_json(self):
+        value = 'C:\\temp\\"quoted"\\'
+        token = self.store.get_or_create(self.scope, "NAME", value)
+        result = self.rehydrate({"payload": json.dumps({"path": token})})
+        self.assertEqual({"path": value}, json.loads(result.arguments["payload"]))
+
+    def test_nested_json_inside_json_string_argument(self):
+        raw = json.dumps({"payload": json.dumps({"n": self.name})})
+        outer = json.loads(self.rehydrate(raw).arguments)
+        self.assertEqual({"n": NAME}, json.loads(outer["payload"]))
+
+    def test_nested_json_without_tokens_keeps_exact_text(self):
+        args = {"payload": '{ "status" :  "ok" }', "list": "[1,  2]"}
+        self.assertEqual(args, to_plain(self.rehydrate(args).arguments))
+
+    def test_bracket_text_that_is_not_json_stays_text(self):
+        result = self.rehydrate({"note": f"[draft] for {self.name}", "tok": self.name})
+        self.assertEqual({"note": f"[draft] for {NAME}", "tok": NAME}, to_plain(result.arguments))
+
+    def test_unresolved_token_in_nested_json_aborts(self):
+        self.assert_aborts({"payload": json.dumps({"n": "[NAME_9_AAAAAA]"})}, "unresolved token")
+        self.assert_aborts({"payload": json.dumps({"n": "[NAME_1]"})}, "malformed token")
 
 
 class IsolationTest(_RehydrationTestCase):

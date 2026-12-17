@@ -9,10 +9,17 @@ tenant + session scope. Arguments keep their outer type:
 * a valid JSON string is parsed, rehydrated and serialized back to a string;
 * any other string is plain text, and its tokens are replaced in place.
 
+A string leaf inside the arguments that is itself a JSON object or array is
+handled the same way, so a stored value with quotes or backslashes is escaped
+and cannot add fields to the nested JSON. JSON that has tokens is serialized
+again with normal spacing; JSON without tokens keeps its exact text. Repeated
+keys in any JSON text abort the call, because tools differ on which duplicate
+they keep. A JSON number too large for a float fails closed.
+
 Rehydrated arguments go to a real tool, so the rule is all or nothing: one
-token that does not resolve in this scope, or bracketed text that looks like a
-token but does not match the grammar (e.g. "[NAME_1]"), aborts the whole call
-with RehydrationError. Nothing is guessed and no other scope is searched.
+token that does not resolve in this scope, or text that looks like a mangled
+token (e.g. "[NAME_1]", "NAME_1_K7P4D2", "[NAME-1-K7P4D2]"), aborts the whole
+call with RehydrationError. Nothing is guessed and no other scope is searched.
 Replacement is a single pass, so a value that itself looks like a token is
 never resolved again. Arguments without tokens are returned unchanged.
 
@@ -33,6 +40,13 @@ __all__ = ["RehydrationError", "ToolCallRehydrator"]
 
 # Anything shaped like a placeholder; each match must also be a real token.
 _TOKEN_LIKE = re.compile(r"\[[A-Za-z][A-Za-z_]*_[0-9]+(?:_[A-Za-z0-9]*)?\]")
+# A token core (category, counter, 6-char tag) left after exact tokens are
+# removed, in any case, bracketed or not. Spaces are not separators so prose
+# such as "Call 2 people" is not mistaken for a token.
+_TOKEN_CORE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]+(?:_[A-Za-z]+)*[_-][0-9]+[_-][A-Za-z0-9]{6}(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 _NOT_JSON = object()
 
 
@@ -78,7 +92,7 @@ class ToolCallRehydrator:
             return _new_call(call, substitute(arguments))
         rebuilt = _rebuild(parsed, substitute)
         if isinstance(arguments, str):
-            rebuilt = json.dumps(rebuilt, ensure_ascii=False, allow_nan=False)
+            rebuilt = _dumps(rebuilt)
         return _new_call(call, rebuilt)
 
     def _resolve(self, scope: TokenScope, token: str) -> str:
@@ -100,15 +114,31 @@ def _to_scope(scope: object) -> TokenScope:
 
 
 def _parse_json(text: str) -> object:
+    """Return parsed JSON, or _NOT_JSON; repeated keys or deep input abort."""
+
     def reject_constant(_: str) -> object:
         raise ValueError("non-finite number")
 
+    def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, item in pairs:
+            if key in result:
+                raise RehydrationError("duplicate key")
+            result[key] = item
+        return result
+
     try:
-        return json.loads(text, parse_constant=reject_constant)
+        return json.loads(
+            text, parse_constant=reject_constant, object_pairs_hook=unique_keys
+        )
     except RecursionError:
         raise RehydrationError("nesting too deep") from None
     except ValueError:
         return _NOT_JSON
+
+
+def _dumps(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
 def _collector(strings: list[str]) -> Callable[[str], str]:
@@ -126,6 +156,8 @@ def _discover(strings: list[str]) -> tuple[str, ...]:
         for match in _TOKEN_LIKE.finditer(text):
             if not TOKEN_PATTERN.fullmatch(match.group(0)):
                 raise RehydrationError("malformed token")
+        if _TOKEN_CORE.search(TOKEN_PATTERN.sub(" ", text)):
+            raise RehydrationError("malformed token")
         for match in TOKEN_PATTERN.finditer(text):
             found.setdefault(match.group(0))
     return tuple(found)
@@ -136,8 +168,17 @@ def _rebuild(
     transform: Callable[[str], str],
     active: frozenset[int] = frozenset(),
 ) -> object:
-    """Return a plain JSON copy with transform applied to every string."""
+    """Return a plain JSON copy with transform applied to every string.
+
+    A string holding a JSON object or array is parsed and rebuilt too, then
+    serialized again only if rebuilding changed it.
+    """
     if isinstance(value, str):
+        if value.lstrip()[:1] in ("{", "["):
+            nested = _parse_json(value)
+            if isinstance(nested, (dict, list)):
+                rebuilt = _rebuild(nested, transform, active)
+                return value if rebuilt == nested else _dumps(rebuilt)
         return transform(value)
     if value is None or isinstance(value, (bool, int)):
         return value
