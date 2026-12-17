@@ -1,4 +1,4 @@
-"""Stand-in for the PDF's provided fake agent (DEC-02), with fake HR tools.
+"""Stand-in for the PDF's provided fake agent, with fake HR tools.
 
 The agent only knows a model-call-compatible callable, model_call(messages,
 tools) -> {"content", "tool_calls"}. It imports nothing from the gateway, so
@@ -16,8 +16,8 @@ call repeated within one workflow and a tool-call id already used in the
 session, all before running anything or adding the call to history. The model and
 tool loop is bounded. Authorization (may this user change this record) is the
 HR system's job and is out of scope here, as are free-text concerns: V0 sends
-user text unscanned, so requests here avoid PII until the V1 detector
-(PROP-06). History is in memory and spans workflows; close() ends the session
+user text unscanned, so requests here avoid PII until the V1 detector.
+History is in memory and spans workflows; close() ends the session
 and calls the injected session_cleanup. AgentError has fixed reasons only.
 """
 

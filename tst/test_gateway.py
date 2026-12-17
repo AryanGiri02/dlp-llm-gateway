@@ -508,7 +508,7 @@ class FreeTextLimitationTest(_GatewayTestCase):
     def test_v0_free_text_is_not_detected(self):
         """Pins the V0 gap: free text is not scanned, so F1 and AC7 are not met.
 
-        The V1 Detector (PROP-06, Presidio) must protect system, user and
+        The V1 Presidio Detector must protect system, user and
         assistant text; that commit has to flip this test on purpose.
         """
         model = _FakeModel(lambda m: {"content": "ok"})

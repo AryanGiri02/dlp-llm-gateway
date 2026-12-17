@@ -223,7 +223,7 @@ class GatewayIntegrationTest(unittest.TestCase):
 
         The raw name reaches the model, and also the trace, because call 2
         has structured findings and its request trace carries the user text.
-        The V1 Presidio detector commit (PROP-06) must flip BOTH assertions.
+        The V1 Presidio detector commit must flip BOTH assertions.
         """
         self.stack.agent.run("Please make my manager Blake Sample my emergency contact.")
         self.assertIn("Blake Sample", self.stack.model.received[0])

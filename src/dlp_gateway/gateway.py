@@ -39,7 +39,7 @@ closed until a free-text detector exists.
 
 V0 limitation: system, user and assistant free text is not scanned, so raw
 PII typed there reaches the model and, when the call has findings, the trace.
-V0 therefore does not meet F1 or AC7 for free text; the V1 Detector (PROP-06)
+V0 therefore does not meet F1 or AC7 for free text; the V1 free-text Detector
 must protect it through the same dry-run-then-protect flow.
 """
 
@@ -261,7 +261,7 @@ def _protect_messages(
                 message["tool_calls"] = calls
             protected.append(message)
         else:
-            # A tool result names its call only by tool_call_id (Decision 1b (i)).
+            # A tool result names its call only by tool_call_id.
             tool = tool_names.get(item.tool_call_id)
             if tool is None:
                 raise GatewayError("uncorrelated tool result")
