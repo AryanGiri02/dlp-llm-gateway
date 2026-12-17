@@ -1,0 +1,169 @@
+# DLP LLM Gateway
+
+A data-loss-prevention wrapper for LLM calls. It sits between an agent and its
+model and makes sure the model provider and the tracing pipeline see
+placeholders instead of personal data, while downstream tools still receive the
+real values. It implements the take-home interface:
+
+```python
+def model_call(messages, tools) -> {"content", "tool_calls": [{"id", "name", "arguments"}]}
+def gateway(model_call, policy, store, trace_sink) -> wrapped(messages, tools, ctx)
+# ctx = {"tenant_id", "session_id", "run_id"}
+```
+
+Everything runs locally on synthetic data. There is no hosted model, no API key,
+no network call at runtime and no real personal data anywhere in this repository.
+
+## What it does
+
+- **Field-level policy from config.** Every field of every tool's arguments and
+  results has an explicit `strip`, `tokenize` (with a category) or `allow` rule.
+  A field with no rule, or a payload whose shape drifts, is rejected.
+- **Scoped tokens.** Sensitive values become placeholders such as
+  `[NAME_1_K7P4D2]`. The same value in the same tenant + session always gets the
+  same token, and different values get different tokens. The random tag makes
+  another scope's placeholder unresolvable.
+- **Free-text protection (V1).** With a detector, system, user and assistant text
+  and plain-text tool results are scanned by local regex patterns and Microsoft
+  Presidio, and values the session has already tokenized are found again exactly.
+- **Rehydration before the action.** Placeholders in the model's tool calls are
+  replaced with real values only after the response has been traced, and only
+  from the caller's own scope. One unknown or foreign placeholder rejects the call.
+- **Safe tracing.** Trace events hold the protected payload, category counts and
+  an unresolved count. They hold no tenant or session ids and no raw values.
+  The gateway itself logs nothing.
+
+See [docs/architecture.md](docs/architecture.md) for the design,
+[docs/security.md](docs/security.md) for boundaries and limitations, and
+[docs/stages.md](docs/stages.md) for the V0/V1/V2 plan.
+
+## Requirements
+
+- Python **3.12 or newer** (the code uses `type` statements). The macOS system
+  `python3` 3.9 will not work.
+- Core and tests: standard library only.
+- Optional free-text engine (the `presidio` extra): presidio-analyzer 2.2.366,
+  spaCy 3.8.21 and the spaCy English model en_core_web_sm 3.8.0. All are MIT
+  licensed and run locally.
+
+## Quick start (standard library only)
+
+```bash
+PYTHONPATH=src python3.12 -m unittest discover -s tst -t . -v
+```
+
+This runs the whole suite. Tests that need Presidio are skipped when it is not
+installed. No key, network or setup is needed.
+
+## Optional: install the local Presidio engine
+
+Installing needs network once. After that, everything runs offline. The
+`presidio` extra pins presidio-analyzer and spaCy, and installs the English model
+from its official spaCy release wheel. Transitive packages are not locked.
+
+```bash
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e '.[presidio]'     # or: uv pip install -e '.[presidio]'
+```
+
+Then run the full suite again; the real-engine tests now run too:
+
+```bash
+python -m unittest discover -s tst -t . -v
+```
+
+At runtime `PresidioDetector.from_spacy_model()` never downloads a model, sets
+`TLDEXTRACT_PUBLIC_SUFFIX_LIST_URLS=""` (unless you set it) so Presidio's email
+check uses its bundled suffix list instead of fetching one, and raises the
+`presidio-analyzer` logger to WARNING because its DEBUG output contains raw text.
+
+## Interactive demo
+
+```bash
+python -m dlp_gateway.demo          # inside the venv above
+```
+
+It needs the Presidio extra and model. Without them it prints a fixed install
+message and exits with code 2 (the message names the generic install commands;
+the pinned route is the `presidio` extra above). Type a request such as
+`Please make my manager my emergency contact.`, then `exit`.
+
+For each request the demo runs the stand-in agent through the real gateway and
+prints: what you typed, the protected model input, the tokenized tool call,
+what the local fake HR tool received (real values, labelled as the local
+boundary), the safe trace, the status from the tool result, and a leak check.
+It never prints token mappings or the over-fetched hidden fields. On `exit` it
+deletes the session's token mappings.
+
+## Using the gateway
+
+```python
+from dlp_gateway.detector import CompositeDetector, PatternDetector, PresidioDetector
+from dlp_gateway.gateway import gateway
+from dlp_gateway.policy import FieldPolicy, ToolContract
+from dlp_gateway.store import InMemoryTokenStore
+from dlp_gateway.trace import InMemoryTraceSink
+
+policy = FieldPolicy.from_config(policy_config, ToolContract.from_config(contract_config))
+wrapped = gateway(
+    model_call, policy, InMemoryTokenStore(), InMemoryTraceSink(),
+    detector=CompositeDetector(PatternDetector(), PresidioDetector.from_spacy_model()),
+)
+response = wrapped(messages, tools, {"tenant_id": "t1", "session_id": "s1", "run_id": "run-1"})
+```
+
+`detector=` is optional and keyword-only. Without it the gateway runs in V0 mode:
+structured data is protected, free text is not scanned. A complete example
+policy is in [`tst/acceptance_policy.json`](tst/acceptance_policy.json), and the
+same rules are in `dlp_gateway.demo.DEMO_POLICY`.
+
+## Acceptance coverage
+
+`tst/test_acceptance.py` runs each fixture on the composed stack (agent or
+message list, gateway, file-loaded policy, store, detector, trace sink; only the
+model is scripted). It checks canary values in every model input, trace event,
+stdout, stderr and Python log record. `tst/acceptance_map.json` is the
+machine-readable map.
+
+| Fixture | Pass means | Test |
+|---|---|---|
+| F1 Free-text carryover | Name tokenized; intent unchanged | `test_f1_free_text_carryover` (+ `_real_presidio`) |
+| F2 Structural over-fetch | Each field gets its policy; no raw sensitive value reaches the model | `test_f2_structural_over_fetch` |
+| F3 No PII | Payload unchanged; nothing logged | `test_f3_no_pii` |
+| F4 Two people, same type, one repeated | Two distinct tokens; each rehydrates to the right person | `test_f4_two_people_same_type_one_repeated` |
+| F5 Malformed / nested input | No crash; nested fields still handled | `test_f5_malformed_and_nested_input` |
+| F6 Outbound tool call with token | Downstream gets real value; trace gets token | `test_f6_outbound_tool_call_with_token` |
+| F7 Same placeholder from another tenant/session | Not resolved to the original value | `test_f7_same_placeholder_from_another_tenant_or_session` |
+
+AC1-AC8 are mapped in the same file (`test_ac1_...` to `test_ac8_...`, with AC4
+and AC5 covered by F4 and F6). Two readings to note: for F5, "no crash" means a
+controlled, value-free `GatewayError` before the model, store or trace is
+touched; for F3, "nothing logged" is checked for a conversation with no PII. In
+a longer session the replayed history carries earlier placeholders, so later
+turns are still traced (placeholders only).
+
+## Layout
+
+```
+src/dlp_gateway/   contracts, policy, protection, store, rehydration, trace,
+                   detector, free_text, gateway, agent (stand-in + fake HR), demo
+tst/               unit, integration and acceptance tests; acceptance policy/map
+docs/              architecture, security and limitations, stages
+```
+
+## Dependencies and licences
+
+| Component | Version | Licence |
+|---|---|---|
+| Core runtime and tests | Python 3.12 standard library | PSF |
+| presidio-analyzer | 2.2.366 | MIT |
+| spaCy | 3.8.21 | MIT |
+| en_core_web_sm (spaCy model) | 3.8.0 | MIT |
+| hatchling (build backend, install only) | 1.33.0 | MIT |
+
+The 53 packages pulled in by the `presidio` extra were checked from their
+installed metadata. All are open source: permissive (MIT, BSD, Apache-2.0, ISC,
+PSF, CNRI-Python, Zlib, CC0) or weak copyleft (MPL-2.0 for certifi and part of
+tqdm). Nothing requires payment, an account or a key. No licence has been chosen for this repository
+itself yet.

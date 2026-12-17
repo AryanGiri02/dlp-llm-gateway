@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dlp-gateway"
+version = "0.1.0"
+description = "Local data-loss-prevention gateway for LLM model calls: field policy, scoped tokens, rehydration and safe tracing."
+readme = "README.md"
+requires-python = ">=3.12"
+# The gateway and its tests need only the standard library.
+dependencies = []
+
+[project.optional-dependencies]
+# Local free-text engine (all MIT). Installing needs network once; runtime is offline.
+presidio = [
+    "presidio-analyzer==2.2.366",
+    "spacy==3.8.21",
+    "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+]
+
+[tool.hatch.metadata]
+# Needed for the pinned spaCy model, installed from spaCy's own release wheel.
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dlp_gateway"]
