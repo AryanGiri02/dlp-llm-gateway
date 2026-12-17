@@ -1,0 +1,268 @@
+"""Opt-in helpers for checking RedisTokenStore against a live Redis server.
+
+Nothing here runs by default. The module has no test* name, so unittest
+discovery never imports it on its own, and importing it opens no connection
+and does not import redis-py. A live check needs both environment variables:
+* DLP_REDIS_LIVE=1
+* DLP_REDIS_LIVE_URL=rediss://... (TLS only; never written to a file)
+Unset, empty or "0" means off. Any other flag value, a missing URL or a URL
+that is not rediss:// is a misconfiguration and raises LiveRedisConfigError
+with fixed text, so an opted-in run can never pass silently.
+
+The URL is read from the environment at call time and handed only to
+redis-py. No message, repr or log here contains it, and every redis-py
+exception is re-raised as fixed text from None, because redis-py's own
+messages can name the host and port.
+
+Every run writes under its own key prefix dlpv21-<UTC yyyymmddHHMM>-<8 hex>.
+cleanup() touches only keys under one such prefix: it gives each a 15-minute
+backstop expiry first, then deletes it, then re-scans and fails if anything is
+left. sweep() lists (and with delete=True removes) keys under any dlpv21-*
+prefix that a killed run left behind. Use a database dedicated to this check.
+
+CLI (opted in): python -m tst.live_redis sweep [--delete]
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import secrets
+import sys
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
+
+from dlp_gateway.redis_store import RedisTokenStore
+from dlp_gateway.store import TokenStoreError
+
+__all__ = [
+    "BACKSTOP_MS",
+    "FLAG_VAR",
+    "URL_VAR",
+    "Inspector",
+    "LiveRedisConfigError",
+    "LiveRedisError",
+    "cleanup",
+    "inspect_client",
+    "live_url",
+    "make_live_store",
+    "new_prefix",
+    "opted_in",
+    "sweep",
+]
+
+FLAG_VAR = "DLP_REDIS_LIVE"
+URL_VAR = "DLP_REDIS_LIVE_URL"
+BACKSTOP_MS = 900_000  # 15 minutes
+PREFIX_PATTERN = re.compile(r"dlpv21-[0-9]{12}-[0-9a-f]{8}")
+SWEEP_MATCH = "dlpv21-*"
+INSPECT_TIMEOUT_S = 2.0
+INSPECT_RETRIES = 1
+
+NOT_OPTED_IN = "live redis check is off: set DLP_REDIS_LIVE=1 to run it"
+BAD_FLAG = "live redis check: DLP_REDIS_LIVE must be 1 (or unset to skip)"
+MISSING_URL = "live redis check: DLP_REDIS_LIVE_URL is not set"
+NOT_TLS = "live redis check: DLP_REDIS_LIVE_URL must start with rediss://"
+NO_CLIENT = "live redis check: install the redis extra"
+BAD_PREFIX = "live redis check: invalid run prefix"
+UNAVAILABLE = "live redis check: server unavailable"
+NO_BACKSTOP = "live redis check: backstop expiry was not applied"
+LEFTOVER = "live redis check: cleanup left keys behind"
+
+_OFF_VALUES = ("", "0")
+
+
+class LiveRedisConfigError(Exception):
+    """An opted-in live run is misconfigured; the text is fixed and secret-free."""
+
+
+class LiveRedisError(Exception):
+    """A live server call or cleanup check failed; the text is fixed and secret-free."""
+
+
+def _env(environ: Mapping[str, str] | None) -> Mapping[str, str]:
+    return os.environ if environ is None else environ
+
+
+def opted_in(environ: Mapping[str, str] | None = None) -> bool:
+    """True only for DLP_REDIS_LIVE=1; off for unset, "" or "0"; error otherwise."""
+    flag = _env(environ).get(FLAG_VAR, "")
+    if flag in _OFF_VALUES:
+        return False
+    if flag != "1":
+        raise LiveRedisConfigError(BAD_FLAG)
+    return True
+
+
+def live_url(environ: Mapping[str, str] | None = None) -> str:
+    """Return the opted-in rediss:// URL; raise fixed text for any other state."""
+    env = _env(environ)
+    if not opted_in(env):
+        raise LiveRedisConfigError(NOT_OPTED_IN)
+    url = env.get(URL_VAR, "")
+    if not url:
+        raise LiveRedisConfigError(MISSING_URL)
+    if url[:9].lower() != "rediss://":
+        raise LiveRedisConfigError(NOT_TLS)
+    return url
+
+
+def new_prefix(now: datetime | None = None) -> str:
+    """A fresh run prefix, e.g. dlpv21-202612180930-1a2b3c4d (28 characters)."""
+    stamp = (now or datetime.now(UTC)).astimezone(UTC).strftime("%Y%m%d%H%M")
+    return f"dlpv21-{stamp}-{secrets.token_hex(4)}"
+
+
+def _check_prefix(prefix: object) -> str:
+    if not isinstance(prefix, str) or not PREFIX_PATTERN.fullmatch(prefix):
+        raise LiveRedisError(BAD_PREFIX)
+    return prefix
+
+
+def make_live_store(prefix: str, *, environ: Mapping[str, str] | None = None, **kwargs: object) -> RedisTokenStore:
+    """The only way the live checks build a store: the merged from_url, one prefix."""
+    url = live_url(environ)
+    return RedisTokenStore.from_url(url, key_prefix=_check_prefix(prefix), **kwargs)
+
+
+class Inspector:
+    """Raw-client view used only for PTTL, SCAN, PEXPIRE, DEL and PING checks.
+
+    Every client exception becomes LiveRedisError(UNAVAILABLE) from None.
+    """
+
+    def __init__(self, client: object) -> None:
+        self._client = client
+
+    def __repr__(self) -> str:
+        return "Inspector()"
+
+    def _call(self, name: str, *args: object, **kwargs: object) -> object:
+        try:
+            return getattr(self._client, name)(*args, **kwargs)
+        except Exception:
+            raise LiveRedisError(UNAVAILABLE) from None
+
+    def keys(self, match: str) -> list[str]:
+        try:
+            found = [
+                key.decode("utf-8") if isinstance(key, bytes) else key
+                for key in self._client.scan_iter(match=match, count=500)
+            ]
+        except Exception:
+            raise LiveRedisError(UNAVAILABLE) from None
+        return sorted(set(found))
+
+    def pttl(self, key: str) -> int:
+        reply = self._call("pttl", key)
+        if not isinstance(reply, int) or isinstance(reply, bool):
+            raise LiveRedisError(UNAVAILABLE)
+        return reply
+
+    def exists(self, key: str) -> bool:
+        return self.pttl(key) != -2  # PTTL is -2 only for a missing key
+
+    def pexpire(self, key: str, ms: int) -> bool:
+        return self._call("pexpire", key, ms) is True
+
+    def delete(self, *keys: str) -> int:
+        return int(self._call("delete", *keys)) if keys else 0
+
+    def ping(self) -> bool:
+        return self._call("ping") is True
+
+
+def inspect_client(*, environ: Mapping[str, str] | None = None) -> Inspector:
+    """An Inspector on a raw redis-py client for the opted-in URL.
+
+    The URL first goes through RedisTokenStore.from_url, so the same TLS and
+    limit refusals apply and the "redis" logger is held at INFO. Opens nothing.
+    """
+    url = live_url(environ)
+    try:
+        import redis
+        from redis.backoff import NoBackoff
+        from redis.retry import Retry
+    except ImportError:
+        raise LiveRedisConfigError(NO_CLIENT) from None
+    RedisTokenStore.from_url(url, key_prefix="dlpv21")  # validation only
+    try:
+        client = redis.Redis.from_url(
+            url,
+            decode_responses=False,
+            socket_timeout=INSPECT_TIMEOUT_S,
+            socket_connect_timeout=INSPECT_TIMEOUT_S,
+            retry=Retry(NoBackoff(), INSPECT_RETRIES),
+        )
+    except Exception:
+        raise LiveRedisError(UNAVAILABLE) from None
+    return Inspector(client)
+
+
+def _remove(inspector: Inspector, keys: Iterable[str]) -> int:
+    """Backstop-expire, check, then delete the given keys."""
+    keys = list(keys)
+    for key in keys:
+        inspector.pexpire(key, BACKSTOP_MS)
+    for key in keys:
+        ttl = inspector.pttl(key)
+        if ttl != -2 and not 0 < ttl <= BACKSTOP_MS:
+            raise LiveRedisError(NO_BACKSTOP)
+    removed = 0
+    for start in range(0, len(keys), 100):
+        removed += inspector.delete(*keys[start : start + 100])
+    return removed
+
+
+def cleanup(prefix: str, inspector: Inspector) -> int:
+    """Remove every key under one dlpv21 run prefix; fail if any is left."""
+    prefix = _check_prefix(prefix)
+    head = prefix + ":"
+    keys = [key for key in inspector.keys(head + "*") if key.startswith(head)]
+    removed = _remove(inspector, keys)
+    if any(key.startswith(head) for key in inspector.keys(head + "*")):
+        raise LiveRedisError(LEFTOVER)
+    return removed
+
+
+def sweep(inspector: Inspector, *, delete: bool = False) -> dict[str, int]:
+    """Count keys per dlpv21 run prefix; with delete=True also remove them.
+
+    Keys whose prefix is not an exact run prefix are never counted or touched.
+    Do not delete while another live run is in progress.
+    """
+    counts: dict[str, list[str]] = {}
+    for key in inspector.keys(SWEEP_MATCH):
+        prefix, sep, _ = key.partition(":")
+        if sep and PREFIX_PATTERN.fullmatch(prefix):
+            counts.setdefault(prefix, []).append(key)
+    if delete:
+        for prefix in counts:
+            cleanup(prefix, inspector)
+    return {prefix: len(keys) for prefix, keys in sorted(counts.items())}
+
+
+def main(
+    argv: list[str] | None = None, *, environ: Mapping[str, str] | None = None, inspector: Inspector | None = None
+) -> int:
+    parser = argparse.ArgumentParser(prog="python -m tst.live_redis")
+    parser.add_argument("command", choices=("sweep",))
+    parser.add_argument("--delete", action="store_true", help="remove the listed keys (default: list only)")
+    args = parser.parse_args(argv)
+    try:
+        if inspector is None:
+            inspector = inspect_client(environ=environ)
+        counts = sweep(inspector, delete=args.delete)
+    except (LiveRedisConfigError, LiveRedisError, TokenStoreError) as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    action = "removed" if args.delete else "found"
+    for prefix, count in counts.items():
+        print(f"{prefix}: {count} keys {action}")
+    print(f"total: {sum(counts.values())} keys {action} under {len(counts)} run prefixes")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,464 @@
+"""Offline tests for the opt-in live Redis harness (tst/live_redis.py).
+
+These run in normal discovery on FakeRedis or on redis-py with every name
+lookup and connect refused, so they need no server and open no socket. All
+URLs, hosts and passwords are synthetic; the .invalid domain never resolves.
+"""
+
+import fnmatch
+import importlib.util
+import inspect
+import io
+import logging
+import os
+import subprocess
+import sys
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+from dlp_gateway import redis_store
+from dlp_gateway.redis_store import RedisTokenStore
+from dlp_gateway.store import TokenStoreError
+from tst import live_redis
+from tst.fake_redis import FakeClock, FakeRedis, FakeRedisServer
+from tst.live_redis import (
+    BACKSTOP_MS,
+    FLAG_VAR,
+    URL_VAR,
+    Inspector,
+    LiveRedisConfigError,
+    LiveRedisError,
+    cleanup,
+    live_url,
+    make_live_store,
+    new_prefix,
+    opted_in,
+    sweep,
+)
+from tst.store_contract import scope
+
+FAKE_PASSWORD = "zz-fake-pass-0001"
+FAKE_HOST = "db.dlpv21.invalid"
+# Built from parts so no credential-bearing URL literal sits in the source.
+FAKE_URL = "rediss://default:" + FAKE_PASSWORD + "@" + FAKE_HOST + ":6380"
+PLAIN_URL = "redis://default:" + FAKE_PASSWORD + "@" + FAKE_HOST + ":6379"
+PRIVATE = (FAKE_PASSWORD, FAKE_HOST, "default:", ":6380", ":6379")
+RUN = "dlpv21-202612180930-1a2b3c4d"
+OTHER_RUN = "dlpv21-202612180930-ffffffff"
+REPO = Path(__file__).resolve().parent.parent
+
+
+def env(flag="1", url=FAKE_URL):
+    values = {}
+    if flag is not None:
+        values[FLAG_VAR] = flag
+    if url is not None:
+        values[URL_VAR] = url
+    return values
+
+
+def text_of(error):
+    return str(error) + repr(error) + repr(error.args)
+
+
+class GatingTest(unittest.TestCase):
+    def test_off_unless_flag_is_exactly_one(self):
+        for flag in (None, "", "0"):
+            with self.subTest(flag=flag):
+                self.assertFalse(opted_in(env(flag=flag)))
+        self.assertTrue(opted_in(env()))
+
+    def test_unclear_flag_values_fail_loudly(self):
+        for flag in ("true", "yes", "on", " 1", "1 ", "2", "01"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(LiveRedisConfigError) as caught:
+                    opted_in(env(flag=flag))
+                self.assertEqual(live_redis.BAD_FLAG, str(caught.exception))
+
+    def test_url_is_withheld_when_not_opted_in(self):
+        for flag in (None, "", "0"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(LiveRedisConfigError) as caught:
+                    live_url(env(flag=flag))
+                self.assertEqual(live_redis.NOT_OPTED_IN, str(caught.exception))
+
+    def test_opted_in_without_url_fails_loudly(self):
+        for url in (None, ""):
+            with self.subTest(url=url):
+                with self.assertRaises(LiveRedisConfigError) as caught:
+                    live_url(env(url=url))
+                self.assertEqual(live_redis.MISSING_URL, str(caught.exception))
+
+    def test_only_rediss_urls_are_accepted(self):
+        for url in (PLAIN_URL, "unix:///run/redis.sock", FAKE_HOST + ":6380", "rediss:/" + FAKE_HOST, "http://x"):
+            with self.subTest(url=url):
+                with self.assertRaises(LiveRedisConfigError) as caught:
+                    live_url(env(url=url))
+                self.assertEqual(live_redis.NOT_TLS, str(caught.exception))
+        self.assertEqual(FAKE_URL, live_url(env()))
+        upper = "REDISS://" + FAKE_URL[9:]
+        self.assertEqual(upper, live_url(env(url=upper)))
+
+    def test_config_errors_never_contain_the_url(self):
+        for values in (env(flag="yes"), env(flag="0"), env(url=""), env(url=PLAIN_URL)):
+            with self.subTest(keys=sorted(values)):
+                with self.assertRaises(LiveRedisConfigError) as caught:
+                    live_url(values)
+                for private in PRIVATE:
+                    self.assertNotIn(private, text_of(caught.exception))
+                self.assertIsNone(caught.exception.__cause__)
+
+    def test_reads_the_process_environment_by_default(self):
+        with mock.patch.dict(os.environ, env(), clear=False):
+            self.assertEqual(FAKE_URL, live_url())
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(opted_in())
+
+
+class PrefixTest(unittest.TestCase):
+    def test_shape_matches_the_adapter_prefix_rule(self):
+        prefix = new_prefix()
+        self.assertEqual(28, len(prefix))
+        self.assertRegex(prefix, live_redis.PREFIX_PATTERN)
+        self.assertIsNotNone(redis_store._PREFIX.fullmatch(prefix))
+        self.assertTrue(fnmatch.fnmatchcase(prefix, live_redis.SWEEP_MATCH))
+
+    def test_stamp_is_utc(self):
+        ist = timezone(timedelta(hours=5, minutes=30))
+        prefix = new_prefix(datetime(2026, 12, 18, 15, 0, tzinfo=ist))
+        self.assertTrue(prefix.startswith("dlpv21-202612180930-"), prefix)
+        self.assertTrue(new_prefix(datetime(2026, 1, 2, 3, 4, tzinfo=UTC)).startswith("dlpv21-202601020304-"))
+
+    def test_prefixes_are_unique(self):
+        moment = datetime(2026, 12, 18, 9, 30, tzinfo=UTC)
+        self.assertEqual(2000, len({new_prefix(moment) for _ in range(2000)}))
+
+
+class MakeLiveStoreTest(unittest.TestCase):
+    def test_not_opted_in_never_builds_a_store(self):
+        with mock.patch.object(RedisTokenStore, "from_url") as from_url:
+            for values in (env(flag=None), env(url=None), env(url=PLAIN_URL)):
+                with self.subTest(keys=sorted(values)):
+                    with self.assertRaises(LiveRedisConfigError):
+                        make_live_store(RUN, environ=values)
+        from_url.assert_not_called()
+
+    def test_only_run_prefixes_are_allowed(self):
+        with mock.patch.object(RedisTokenStore, "from_url") as from_url:
+            for prefix in ("dlpgw", "dlpv21", "dlpv21-*", RUN + "x", RUN.upper(), RUN + ":s", "", None):
+                with self.subTest(prefix=prefix):
+                    with self.assertRaises(LiveRedisError) as caught:
+                        make_live_store(prefix, environ=env())
+                    self.assertEqual(live_redis.BAD_PREFIX, str(caught.exception))
+        from_url.assert_not_called()
+
+    def test_builds_through_the_merged_from_url(self):
+        with mock.patch.object(RedisTokenStore, "from_url", return_value="store") as from_url:
+            self.assertEqual("store", make_live_store(RUN, environ=env(), idle_ttl_ms=60_000))
+        from_url.assert_called_once_with(FAKE_URL, key_prefix=RUN, idle_ttl_ms=60_000)
+
+
+def populate(server, prefix, sessions=2):
+    store = RedisTokenStore(FakeRedis(server), key_prefix=prefix)
+    for index in range(sessions):
+        store.get_or_create(scope(tenant="tenant-live", session=f"session-{index}"), "EMAIL", f"zz-person-{index}@example.test")
+    return store
+
+
+def keys_under(server, prefix):
+    return sorted(key for key in server.snapshot() if key.startswith(prefix.encode() + b":"))
+
+
+class CleanupTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.server = FakeRedisServer(self.clock)
+        populate(self.server, RUN)
+        populate(self.server, OTHER_RUN)
+        populate(self.server, "dlpgw")
+        populate(self.server, "dlpv21")
+        self.mine = keys_under(self.server, RUN)
+        self.others = {k: v for k, v in self.server.snapshot().items() if k not in self.mine}
+
+    def test_removes_only_its_own_prefix(self):
+        self.assertEqual(5, len(self.mine), "two scope hashes, two counter hashes, one tag set")
+        removed = cleanup(RUN, Inspector(FakeRedis(self.server)))
+        self.assertEqual(len(self.mine), removed)
+        self.assertEqual([], keys_under(self.server, RUN))
+        self.assertEqual(self.others, self.server.snapshot())
+
+    def test_backstop_expiry_is_set_and_checked_before_any_delete(self):
+        seen = []
+        client = FakeRedis(self.server, before_command=lambda name, args: seen.append((name, args)))
+        cleanup(RUN, Inspector(client))
+        names = [name for name, _ in seen]
+        first_delete = names.index("delete")
+        self.assertEqual(["scan"], names[:1])
+        self.assertEqual({"pexpire", "pttl"}, set(names[1:first_delete]))
+        self.assertEqual(len(self.mine), names.count("pexpire"))
+        self.assertTrue(all(args[1] == BACKSTOP_MS for name, args in seen if name == "pexpire"))
+        self.assertEqual("scan", names[-1], "re-scans after deleting")
+
+    def test_missing_backstop_fails_before_deleting(self):
+        class NoExpiry(FakeRedis):
+            def pexpire(self, name, time, nx=False, xx=False, gt=False, lt=False):
+                return True
+
+        with self.assertRaises(LiveRedisError) as caught:
+            cleanup(RUN, Inspector(NoExpiry(self.server)))
+        self.assertEqual(live_redis.NO_BACKSTOP, str(caught.exception))
+        self.assertEqual(self.mine, keys_under(self.server, RUN))
+
+    def test_backstop_alone_removes_keys_if_delete_never_happens(self):
+        class NoDelete(FakeRedis):
+            def delete(self, *names):
+                return 0
+
+        with self.assertRaises(LiveRedisError) as caught:
+            cleanup(RUN, Inspector(NoDelete(self.server)))
+        self.assertEqual(live_redis.LEFTOVER, str(caught.exception))
+        self.assertEqual(self.mine, keys_under(self.server, RUN))
+        self.clock.advance(BACKSTOP_MS + 1)
+        self.assertEqual([], keys_under(self.server, RUN))
+
+    def test_a_key_that_expires_mid_cleanup_is_not_an_error(self):
+        populate(self.server, RUN)
+        store = RedisTokenStore(FakeRedis(self.server), key_prefix=RUN, idle_ttl_ms=1_000)
+        store.get_or_create(scope(tenant="tenant-live", session="session-ttl"), "EMAIL", "zz-person-9@example.test")
+        # Raw scope keys may vanish between SCAN and PEXPIRE: PTTL -2 is accepted.
+        original = FakeRedis._pexpire
+
+        def expire_some(client, name, time):
+            if b":s:" in name:
+                client.server.remove(name)
+                return False
+            return original(client, name, time)
+
+        with mock.patch.object(FakeRedis, "_pexpire", expire_some):
+            cleanup(RUN, Inspector(FakeRedis(self.server)))
+        self.assertEqual([], keys_under(self.server, RUN))
+
+    def test_refuses_anything_but_one_exact_run_prefix(self):
+        for prefix in ("dlpgw", "dlpv21", "dlpv21-*", "*", RUN + "*", RUN + ":", "", None, RUN.upper()):
+            with self.subTest(prefix=prefix):
+                with self.assertRaises(LiveRedisError) as caught:
+                    cleanup(prefix, Inspector(FakeRedis(self.server)))
+                self.assertEqual(live_redis.BAD_PREFIX, str(caught.exception))
+        self.assertNotIn("delete", self.server.calls)
+        self.assertNotIn("scan", self.server.calls)
+
+    def test_empty_prefix_cleanup_is_a_no_op(self):
+        self.assertEqual(0, cleanup("dlpv21-202612180930-00000000", Inspector(FakeRedis(self.server))))
+        self.assertNotIn("delete", self.server.calls)
+
+
+class SweepTest(unittest.TestCase):
+    def setUp(self):
+        self.server = FakeRedisServer()
+        populate(self.server, RUN, sessions=1)
+        populate(self.server, OTHER_RUN, sessions=3)
+        populate(self.server, "dlpgw")
+        # Look-alikes that are not exact run prefixes are never touched.
+        client = FakeRedis(self.server)
+        for key in ("dlpv21-bad:x", RUN + "0:x", "dlpv21-202612180930-1A2B3C4D:x", "dlpv21-202612180930-1a2b3c4d"):
+            client.hsetnx(key, "f", "v")
+        self.before = self.server.snapshot()
+
+    def test_dry_run_lists_counts_and_changes_nothing(self):
+        counts = sweep(Inspector(FakeRedis(self.server)))
+        self.assertEqual({RUN: 3, OTHER_RUN: 7}, counts)
+        self.assertEqual(self.before, self.server.snapshot())
+
+    def test_delete_removes_only_exact_run_prefixes(self):
+        self.assertEqual({RUN: 3, OTHER_RUN: 7}, sweep(Inspector(FakeRedis(self.server)), delete=True))
+        after = self.server.snapshot()
+        self.assertEqual([], keys_under(self.server, RUN) + keys_under(self.server, OTHER_RUN))
+        self.assertEqual({k: v for k, v in self.before.items() if k in after}, after)
+        self.assertEqual(len(self.before) - 10, len(after))
+        self.assertEqual({}, sweep(Inspector(FakeRedis(self.server))))
+
+    def test_cli_lists_prefixes_and_counts_only(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = live_redis.main(["sweep"], inspector=Inspector(FakeRedis(self.server)))
+        self.assertEqual(0, rc)
+        self.assertEqual(
+            [f"{RUN}: 3 keys found", f"{OTHER_RUN}: 7 keys found", "total: 10 keys found under 2 run prefixes"],
+            out.getvalue().splitlines(),
+        )
+        self.assertEqual("", err.getvalue())
+        self.assertEqual(self.before, self.server.snapshot())
+
+    def test_cli_fails_with_fixed_text_when_not_configured(self):
+        for values, message in ((env(flag=None), live_redis.NOT_OPTED_IN), (env(url=PLAIN_URL), live_redis.NOT_TLS)):
+            with self.subTest(message=message):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = live_redis.main(["sweep", "--delete"], environ=values)
+                self.assertEqual(2, rc)
+                self.assertEqual(message + "\n", err.getvalue())
+                self.assertEqual("", out.getvalue())
+
+
+class InspectorTest(unittest.TestCase):
+    def test_client_errors_become_fixed_text(self):
+        class Broken:
+            def _fail(self, *args, **kwargs):
+                raise ConnectionError(f"Error connecting to {FAKE_HOST}:6380 with {FAKE_PASSWORD}")
+
+            pttl = pexpire = delete = ping = scan_iter = _fail
+
+        inspector = Inspector(Broken())
+        for call in (
+            lambda: inspector.keys("dlpv21-*"),
+            lambda: inspector.pttl("k"),
+            lambda: inspector.exists("k"),
+            lambda: inspector.pexpire("k", 1),
+            lambda: inspector.delete("k"),
+            lambda: inspector.ping(),
+        ):
+            with self.assertRaises(LiveRedisError) as caught:
+                call()
+            self.assertEqual(live_redis.UNAVAILABLE, str(caught.exception))
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertTrue(caught.exception.__suppress_context__)
+        self.assertEqual("Inspector()", repr(inspector))
+
+    def test_scan_failing_mid_iteration_is_wrapped(self):
+        def scan_iter(match=None, count=None):
+            yield b"dlpv21-x:1"
+            raise TimeoutError(FAKE_HOST)
+
+        with self.assertRaises(LiveRedisError):
+            Inspector(mock.Mock(scan_iter=scan_iter)).keys("*")
+
+    def test_unexpected_pttl_reply_fails_closed(self):
+        for reply in (None, b"5", True, 1.5):
+            with self.subTest(reply=reply):
+                with self.assertRaises(LiveRedisError):
+                    Inspector(mock.Mock(pttl=mock.Mock(return_value=reply))).pttl("k")
+
+    def test_exists_and_keys_on_the_fake(self):
+        server = FakeRedisServer()
+        populate(server, RUN, sessions=1)
+        inspector = Inspector(FakeRedis(server, decode_responses=True))
+        found = inspector.keys(RUN + ":*")
+        self.assertEqual(3, len(found))
+        self.assertTrue(all(isinstance(key, str) for key in found))
+        self.assertTrue(inspector.exists(found[0]))
+        self.assertFalse(inspector.exists(RUN + ":missing"))
+        self.assertEqual(0, inspector.delete())
+
+
+class FakeScanAndExpireTest(unittest.TestCase):
+    def test_scan_iter_matches_globs_and_skips_expired_keys(self):
+        clock = FakeClock()
+        client = FakeRedis(FakeRedisServer(clock))
+        for key in ("a:1", "a:2", "ab:1", "b:1"):
+            client.hsetnx(key, "f", "v")
+        self.assertEqual([b"a:1", b"a:2"], list(client.scan_iter(match="a:*")))
+        self.assertEqual(4, len(list(client.scan_iter())))
+        self.assertTrue(client.pexpire("a:1", 10))
+        self.assertFalse(client.pexpire("missing", 10))
+        self.assertEqual(10, client.pttl("a:1"))
+        clock.advance(11)
+        self.assertEqual([b"a:2"], list(client.scan_iter(match=b"a:*")))
+
+    @unittest.skipUnless(importlib.util.find_spec("redis"), "redis-py not installed")
+    def test_fake_signatures_match_redis_py(self):
+        import redis
+
+        for name in ("pexpire", "scan_iter"):
+            with self.subTest(name=name):
+                real = [(p.name, p.kind, p.default) for p in inspect.signature(getattr(redis.Redis, name)).parameters.values()]
+                fake = [(p.name, p.kind, p.default) for p in inspect.signature(getattr(FakeRedis, name)).parameters.values()]
+                self.assertEqual(real, fake)
+
+
+@unittest.skipUnless(importlib.util.find_spec("redis"), "redis-py not installed")
+class RealRedisPyInspectorTest(unittest.TestCase):
+    """inspect_client on the real redis-py: no server; name lookups and connects are refused."""
+
+    def setUp(self):
+        redis_logger = logging.getLogger("redis")
+        self.addCleanup(redis_logger.setLevel, redis_logger.level)
+        redis_logger.setLevel(logging.NOTSET)
+        self.lookups = []
+
+        def refuse(*args, **kwargs):
+            self.lookups.append(1)
+            raise OSError("refused by test")
+
+        for target in ("socket.getaddrinfo", "socket.socket.connect", "socket.create_connection"):
+            patcher = mock.patch(target, refuse)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_inspector_uses_verified_tls_and_opens_nothing_when_built(self):
+        import ssl
+
+        from redis.connection import SSLConnection
+
+        inspector = live_redis.inspect_client(environ=env())
+        pool = inspector._client.connection_pool
+        self.assertIs(SSLConnection, pool.connection_class)
+        conn = pool.make_connection()
+        self.assertEqual((ssl.CERT_REQUIRED, True), (conn.cert_reqs, conn.check_hostname))
+        self.assertEqual((2.0, 2.0, 1), (conn.socket_timeout, conn.socket_connect_timeout, conn.retry.get_retries()))
+        self.assertEqual([], self.lookups)
+
+    def test_unreachable_server_fails_with_fixed_text_and_no_secrets(self):
+        records = []
+        handler = logging.Handler(logging.DEBUG)
+        handler.emit = lambda record: records.append(record.getMessage())
+        root = logging.getLogger()
+        self.addCleanup(root.removeHandler, handler)
+        self.addCleanup(root.setLevel, root.level)
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        inspector = live_redis.inspect_client(environ=env())
+        for call in (inspector.ping, lambda: inspector.keys("dlpv21-*"), lambda: cleanup(RUN, inspector)):
+            with self.assertRaises(LiveRedisError) as caught:
+                call()
+            self.assertEqual(live_redis.UNAVAILABLE, str(caught.exception))
+            text = text_of(caught.exception) + "\n".join(records)
+            for private in PRIVATE:
+                self.assertNotIn(private, text)
+        self.assertGreater(len(self.lookups), 0)
+
+    def test_verification_off_and_limit_options_are_refused(self):
+        for query, message in (
+            ("?ssl_cert_reqs=none", "redis store: tls verification options are not allowed in the url"),
+            ("?ssl_check_hostname=false", "redis store: tls verification options are not allowed in the url"),
+            ("?socket_timeout=60", "redis store: set timeouts and retries as arguments, not in the url"),
+        ):
+            with self.subTest(query=query):
+                with self.assertRaises(TokenStoreError) as caught:
+                    live_redis.inspect_client(environ=env(url=FAKE_URL + query))
+                self.assertEqual(message, str(caught.exception))
+        self.assertEqual([], self.lookups)
+
+
+class IsolationTest(unittest.TestCase):
+    def test_live_modules_are_outside_test_discovery(self):
+        live = sorted(path.name for path in (REPO / "tst").glob("live_*.py"))
+        self.assertIn("live_redis.py", live)
+        for name in live:
+            self.assertFalse(fnmatch.fnmatch(name, "test*.py"), name)
+
+    def test_importing_the_harness_does_not_import_redis_py(self):
+        code = "import sys, tst.live_redis; print('redis' in sys.modules)"
+        environ = {k: v for k, v in os.environ.items() if k not in (FLAG_VAR, URL_VAR)}
+        environ["PYTHONPATH"] = os.pathsep.join([str(REPO / "src"), str(REPO)])
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=REPO, env=environ, capture_output=True, text=True, timeout=60, check=False
+        )
+        self.assertEqual(0, result.returncode, result.stderr[-500:])
+        self.assertEqual("False", result.stdout.strip())
+
+
+if __name__ == "__main__":
+    unittest.main()
