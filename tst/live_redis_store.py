@@ -347,11 +347,9 @@ class LiveMultiInstanceTest(LiveStoreCase, unittest.TestCase):
         prefix = self.prefixes[-1]
         deleter = self.live_store(prefix)
         mine = live_scope("session-churn")
-        progress = threading.Condition()
-        step = len(writers) * RACE_WRITER_CALLS // (RACE_DELETES + 1)  # 29 calls per window
         bound = {}
         conflicts = []
-        counts = {"attempts": 0, "calls": 0, "refusals": 0, "deletes": 0}
+        counts = {"calls": 0, "refusals": 0}
         lock = threading.Lock()
 
         def record(token, value):
@@ -359,53 +357,37 @@ class LiveMultiInstanceTest(LiveStoreCase, unittest.TestCase):
                 if bound.setdefault(token, value) != value:
                     conflicts.append(1)
 
-        def write(store, offset):
-            for index in range(offset, offset + RACE_WRITER_CALLS):
-                with progress:
-                    # Stay at most two delete windows ahead, so every window overlaps a delete.
-                    progress.wait_for(
-                        lambda: counts["attempts"] < (counts["deletes"] + 2) * step
-                        or counts["deletes"] >= RACE_DELETES,
-                        timeout=60,
-                    )
-                    counts["attempts"] += 1
-                    progress.notify_all()
-                value = person(index % 10)
-                try:
-                    token = store.get_or_create(mine, "EMAIL", value)
-                except TokenStoreError as error:
-                    # Known fail-closed refusal: the session was deleted and recreated
-                    # (by any write) between this call's first read and its token check.
-                    if str(error) != "token store integrity check failed":
-                        raise
-                    with lock:
-                        counts["refusals"] += 1
-                    continue
+        def write_one(writer, index):
+            store = writers[writer]
+            value = person(index % 10)
+            try:
+                token = store.get_or_create(mine, "EMAIL", value)
+            except TokenStoreError as error:
+                # Known fail-closed refusal: the session was deleted and recreated
+                # (by any write) between this call's first read and its token check.
+                if str(error) != "token store integrity check failed":
+                    raise
                 with lock:
-                    counts["calls"] += 1
-                record(token, value)
-                resolved = store.resolve(mine, token)
-                if resolved is not None:
-                    record(token, resolved)
+                    counts["refusals"] += 1
+                return
+            with lock:
+                counts["calls"] += 1
+            record(token, value)
+            resolved = store.resolve(mine, token)
+            if resolved is not None:
+                record(token, resolved)
 
-        def delete():
-            # Deletes are paced by writer progress, not by time, so the interleaving
-            # and the command count do not depend on the link's round-trip time.
-            for number in range(1, RACE_DELETES + 1):
-                with progress:
-                    progress.wait_for(lambda n=number: counts["attempts"] >= n * step, timeout=60)
-                deleter.delete_scope(mine)
-                with progress:
-                    counts["deletes"] += 1
-                    progress.notify_all()
-
-        targets = [lambda s=s, o=o: write(s, o) for o, s in enumerate(writers)] + [delete]
-        errors = run_threads(targets)
+        # Deletes are paced by writer progress, not by time, so the interleaving
+        # and the command count do not depend on the link's round-trip time. Any
+        # error stops every thread at once (see live_redis.paced_race).
+        errors, race = live_redis.paced_race(
+            len(writers), RACE_WRITER_CALLS, RACE_DELETES, write_one, lambda: deleter.delete_scope(mine)
+        )
         # Counts only, never values or tokens; shown with -v so a run can report them.
         print(f"\nM4: {counts['calls']} calls, {counts['refusals']} fail-closed refusals, "
-              f"{counts['deletes']} deletes, {len(bound)} tokens", file=sys.stderr)
+              f"{race['deletes']} deletes, {len(bound)} tokens", file=sys.stderr)
         self.assertEqual([], errors)
-        self.assertEqual(RACE_DELETES, counts["deletes"])
+        self.assertEqual(RACE_DELETES, race["deletes"])
         self.assertEqual([], conflicts, "a token string was bound to two values")
         self.assertTrue(all(TOKEN_PATTERN.fullmatch(token) for token in bound))
         # Refusals are transient: with no delete running, every value gets one token on every instance.

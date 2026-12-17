@@ -25,6 +25,10 @@ database dedicated to this check.
 redis-py logs a WARNING naming the host and port if the server refuses HELLO;
 quiet_redis_logs() holds the "redis" logger at ERROR for a live run.
 
+paced_race() runs the M4 writers-against-deletes race with deletes paced by
+writer progress; if any thread exits with an error, every other thread wakes
+and stops, so a failure is reported at once instead of after timeouts.
+
 CLI (opted in): python -m tst.live_redis sweep [--delete] [--min-age-minutes N]
 """
 
@@ -36,7 +40,8 @@ import os
 import re
 import secrets
 import sys
-from collections.abc import Iterable, Mapping
+import threading
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 
 from dlp_gateway.redis_store import RedisTokenStore
@@ -52,6 +57,7 @@ __all__ = [
     "cleanup",
     "inspect_client",
     "old_enough",
+    "paced_race",
     "quiet_redis_logs",
     "live_url",
     "make_live_store",
@@ -283,6 +289,82 @@ def sweep(
             if old_enough(prefix, min_age_minutes, now):
                 cleanup(prefix, inspector)
     return {prefix: len(keys) for prefix, keys in sorted(counts.items())}
+
+
+def paced_race(
+    writers: int,
+    calls: int,
+    deletes: int,
+    write_one: Callable[[int, int], object],
+    delete_one: Callable[[], object],
+    *,
+    timeout: float = 60.0,
+) -> tuple[list[str], dict[str, int]]:
+    """Run the M4 race: writers threads against one deleter, paced by progress.
+
+    Writer w calls write_one(w, index) for index in range(w, w + calls). The
+    deleter calls delete_one() deletes times, the n-th once n * step writer
+    calls have started (step = writers * calls // (deletes + 1)); writers stay
+    at most two windows ahead. If any thread raises, the error is recorded,
+    every waiting thread wakes and stops, and all threads are joined before
+    returning (errors, state). state counts attempts, deletes and timeouts (a
+    wait that ran out; 0 when the pacing works).
+    """
+    step = writers * calls // (deletes + 1)
+    progress = threading.Condition()
+    state = {"attempts": 0, "deletes": 0, "writers_done": 0, "failed": 0, "timeouts": 0}
+    errors: list[str] = []
+
+    def wait(ready: Callable[[], bool]) -> bool:
+        # Called with progress held; False means another thread failed, so stop.
+        if not progress.wait_for(lambda: state["failed"] or ready(), timeout=timeout):
+            state["timeouts"] += 1
+        return not state["failed"]
+
+    def fail(error: Exception) -> None:
+        with progress:
+            errors.append(type(error).__name__ + ": " + str(error))
+            state["failed"] = 1
+            progress.notify_all()
+
+    def write(writer: int) -> None:
+        try:
+            for index in range(writer, writer + calls):
+                with progress:
+                    ahead = lambda: state["attempts"] < (state["deletes"] + 2) * step or state["deletes"] >= deletes
+                    if not wait(ahead):
+                        return
+                    state["attempts"] += 1
+                    progress.notify_all()
+                write_one(writer, index)
+        except Exception as error:
+            fail(error)
+        finally:
+            with progress:
+                state["writers_done"] += 1
+                progress.notify_all()
+
+    def delete() -> None:
+        try:
+            for number in range(1, deletes + 1):
+                with progress:
+                    due = lambda n=number: state["attempts"] >= n * step or state["writers_done"] == writers
+                    if not wait(due):
+                        return
+                delete_one()
+                with progress:
+                    state["deletes"] += 1
+                    progress.notify_all()
+        except Exception as error:
+            fail(error)
+
+    threads = [threading.Thread(target=write, args=(w,), name=f"dlpv21-race-writer-{w}") for w in range(writers)]
+    threads.append(threading.Thread(target=delete, name="dlpv21-race-deleter"))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return errors, {name: state[name] for name in ("attempts", "deletes", "timeouts")}
 
 
 def main(

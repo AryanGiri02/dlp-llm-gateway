@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta, timezone
@@ -507,6 +508,69 @@ class QuietRedisLogsTest(unittest.TestCase):
         live_redis.quiet_redis_logs()
         logging.getLogger("redis.connection").warning("Server/proxy at %s does not support HELLO", FAKE_HOST)
         self.assertEqual([], records)
+
+
+class PacedRaceTest(unittest.TestCase):
+    """live_redis.paced_race (M4's pacing): a failing writer or deleter stops every thread at once."""
+
+    WRITERS, CALLS, DELETES = 4, 300, 40
+
+    def run_race(self, fail_write_at=None, fail_delete_at=None):
+        lock = threading.Lock()
+        seen = {"writes": 0, "deletes": 0}
+
+        def write_one(writer, index):
+            with lock:
+                seen["writes"] += 1
+                if seen["writes"] == fail_write_at:
+                    raise TokenStoreError("token store unavailable")
+
+        def delete_one():
+            with lock:
+                seen["deletes"] += 1
+                if seen["deletes"] == fail_delete_at:
+                    raise TokenStoreError("token store unavailable")
+
+        # A generous timeout: any wait that runs out is counted, and none may.
+        errors, state = live_redis.paced_race(self.WRITERS, self.CALLS, self.DELETES, write_one, delete_one, timeout=30.0)
+        stranded = [t.name for t in threading.enumerate() if t.name.startswith("dlpv21-race-")]
+        return errors, state, seen, stranded
+
+    def test_without_faults_every_call_and_delete_runs_with_no_timeout(self):
+        errors, state, seen, stranded = self.run_race()
+        self.assertEqual([], errors)
+        self.assertEqual({"attempts": 1200, "deletes": 40, "timeouts": 0}, state)
+        self.assertEqual({"writes": 1200, "deletes": 40}, seen)
+        self.assertEqual([], stranded)
+
+    def test_a_failing_writer_stops_every_thread_at_once(self):
+        for fail_at in (1, 100, 1200):
+            with self.subTest(fail_at=fail_at):
+                errors, state, seen, stranded = self.run_race(fail_write_at=fail_at)
+                self.assertEqual(["TokenStoreError: token store unavailable"], errors)
+                self.assertEqual(0, state["timeouts"], "no thread waited out its timeout")
+                self.assertEqual([], stranded)
+
+    def test_a_failing_deleter_stops_every_thread_at_once(self):
+        step = self.WRITERS * self.CALLS // (self.DELETES + 1)
+        for fail_at in (1, 3, 40):
+            with self.subTest(fail_at=fail_at):
+                errors, state, seen, stranded = self.run_race(fail_delete_at=fail_at)
+                self.assertEqual(["TokenStoreError: token store unavailable"], errors)
+                self.assertEqual(0, state["timeouts"], "no thread waited out its timeout")
+                self.assertEqual(fail_at - 1, state["deletes"])
+                self.assertEqual([], stranded)
+                # Writers never run more than two windows past the last finished delete.
+                self.assertLessEqual(seen["writes"], (fail_at + 1) * step)
+
+    def test_errors_carry_only_the_exception_text(self):
+        def write_one(writer, index):
+            raise TokenStoreError("token store integrity check failed")
+
+        errors, state = live_redis.paced_race(2, 5, 1, write_one, lambda: None, timeout=30.0)
+        self.assertTrue(errors)
+        self.assertTrue(all(e == "TokenStoreError: token store integrity check failed" for e in errors))
+        self.assertEqual(0, state["timeouts"])
 
 
 class LatencyStatisticsTest(unittest.TestCase):
