@@ -126,7 +126,10 @@ def gateway(
     """Return wrapped(messages, tools, ctx), a drop-in for model_call.
 
     detector is optional and keyword-only, so the PDF's four positional
-    arguments keep their meaning; without it, free text is not scanned (V0).
+    arguments keep their meaning; without it, free text is not scanned (V0)
+    and any TokenStore is accepted. With it, store must also be a
+    KnownValueTokenStore; otherwise this raises the fixed "invalid gateway
+    configuration" error before any call.
     """
     if not callable(model_call):
         raise GatewayError("invalid gateway configuration")

@@ -1,15 +1,15 @@
 """Free-text protection: detect sensitive spans and swap them for tokens.
 
 FreeTextProtector uses an injected Detector to find spans and an injected
-TokenStore to mint scoped placeholders. Existing placeholders stay exactly as
-they are: they are blanked out before detection (same length, so offsets hold)
+KnownValueTokenStore to mint scoped placeholders. Existing placeholders stay
+exactly as they are: they are blanked out before detection (same length, so offsets hold)
 and any detection is clipped around them. Tokens are minted in reading order
 and spans replaced right to left, so earlier offsets stay valid. The same value in the same scope and category gets
 the same token as in structured data.
 
 A known-value sweep also finds values the scope has already tokenized
-(TokenStore.known_values, optionally plus values the caller is about to
-tokenize) as exact literals: no case folding or fuzzy matching, longest value
+(KnownValueTokenStore.known_values, optionally plus values the caller is
+about to tokenize) as exact literals: no case folding or fuzzy matching, longest value
 first, and a match must not continue an alphanumeric word at either end
 ("Blake Sample" does not match inside "Blake Samples"). Values with no letter
 or digit (such as "-", "." or " ") are never swept, and a match never overlaps
@@ -46,7 +46,7 @@ from dlp_gateway.detector import (
     DetectorError,
     merge_detections,
 )
-from dlp_gateway.store import TOKEN_PATTERN, TokenScope, TokenStore
+from dlp_gateway.store import TOKEN_PATTERN, KnownValueTokenStore, TokenScope
 
 __all__ = ["FreeTextError", "FreeTextProtector", "FreeTextResult"]
 
@@ -70,8 +70,8 @@ class FreeTextResult:
 class FreeTextProtector:
     """Detects and tokenizes sensitive spans in free text."""
 
-    def __init__(self, detector: Detector, store: TokenStore) -> None:
-        if not isinstance(detector, Detector) or not isinstance(store, TokenStore):
+    def __init__(self, detector: Detector, store: KnownValueTokenStore) -> None:
+        if not isinstance(detector, Detector) or not isinstance(store, KnownValueTokenStore):
             raise FreeTextError("invalid free-text configuration")
         self._detector = detector
         self._store = store

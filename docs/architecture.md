@@ -8,11 +8,18 @@ The gateway is plain composition. `gateway(model_call, policy, store, trace_sink
 `ctx`. Each collaborator sits behind a small `typing.Protocol`, so any object
 with the right methods can replace it:
 
+A custom store (for example one backed by a shared database) needs `get_or_create`,
+`resolve` and `delete_scope` (`TokenStore`, the V0 interface). Free-text mode
+also needs `known_values(scope)`, which returns that scope's `(category, value)`
+pairs only (`KnownValueTokenStore`). Passing `detector=` with a store that lacks
+it fails closed at construction with the fixed `invalid gateway configuration`
+error; nothing reaches the model, store or trace.
+
 | Port | Protocol | Bundled implementation |
 |---|---|---|
 | Model | a callable `model_call(messages, tools)` | supplied by the caller (`agent.scripted_model` in tests and the demo) |
 | Field policy | `protection.FieldDecider` | `policy.FieldPolicy`, built from JSON-compatible config |
-| Token store | `store.TokenStore` | `store.InMemoryTokenStore` (thread-safe, per process) |
+| Token store | `store.TokenStore`; `store.KnownValueTokenStore` when `detector` is given | `store.InMemoryTokenStore` (thread-safe, per process) |
 | Trace sink | `trace.TraceSink` | `trace.InMemoryTraceSink` |
 | Free-text detector | `detector.Detector` | `PatternDetector`, `PresidioDetector`, `CompositeDetector` |
 

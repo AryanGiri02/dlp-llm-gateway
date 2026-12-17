@@ -116,7 +116,11 @@ response = wrapped(messages, tools, {"tenant_id": "t1", "session_id": "s1", "run
 ```
 
 `detector=` is optional and keyword-only. Without it the gateway runs in V0 mode:
-structured data is protected, free text is not scanned. A complete example
+structured data is protected, free text is not scanned, and any store with V0's
+`get_or_create`, `resolve` and `delete_scope` works. With a detector the store
+must also implement `known_values(scope)` (`store.KnownValueTokenStore`), or
+`gateway(...)` raises `GatewayError("invalid gateway configuration")` before any
+call. A complete example
 policy is in [`tst/acceptance_policy.json`](tst/acceptance_policy.json), and the
 same rules are in `dlp_gateway.demo.DEMO_POLICY`.
 

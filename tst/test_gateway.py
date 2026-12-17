@@ -755,6 +755,52 @@ class FreeTextGatewayTest(_GatewayTestCase):
             gateway(_FakeModel(lambda m: {}), self.policy, self.store, self.sink, _v1_detector())
 
 
+class _V0Store:
+    """A custom store written to V0's interface: no known_values."""
+
+    def __init__(self, events):
+        self.inner = InMemoryTokenStore(tag_factory=iter(["AAAAAA"]).__next__)
+        self.events = events
+
+    def get_or_create(self, scope, category, value):
+        self.events.append("store.get_or_create")
+        return self.inner.get_or_create(scope, category, value)
+
+    def resolve(self, scope, token):
+        self.events.append("store.resolve")
+        return self.inner.resolve(scope, token)
+
+    def delete_scope(self, scope):
+        self.inner.delete_scope(scope)
+
+
+class StoreCompatibilityTest(_GatewayTestCase):
+    def test_v0_store_works_without_a_detector(self):
+        events = _Events()
+        model = _FakeModel(_update_from_tokens)
+        result = self.wrap(model, store=_V0Store(events))(_history(), TOOLS, CTX)
+        seen = model.received[0][0]
+        for canary in CANARIES:
+            self.assertNotIn(canary, seen)
+            self.assertNotIn(canary, self.trace_text())
+        self.assertIn("[NAME_1_AAAAAA]", seen)
+        arguments = result["tool_calls"][0]["arguments"]
+        self.assertEqual(NAME, arguments["emergency_contact"]["name"])
+        self.assertIn("store.resolve", events)
+
+    def test_detector_mode_without_known_values_fails_closed(self):
+        events = _Events()
+        model = _FakeModel(lambda m: {"content": "ok"}, events)
+        sink = _SpySink(events)
+        self.assert_gateway_error(
+            lambda: self.wrap(model, store=_V0Store(events), sink=sink, detector=_v1_detector()),
+            "invalid gateway configuration",
+        )
+        self.assertEqual([], list(events))
+        self.assertEqual([], model.received)
+        self.assertEqual((), sink.events())
+
+
 ACCEPTANCE_POLICY = os.path.join(os.path.dirname(__file__), "acceptance_policy.json")
 CONTACT_TEXT = "Update my contact: avery.example@hr.test, phone +1-555-0177, SSN 000-00-1001, id E-1001."
 CONTACT_SENT = re.compile(

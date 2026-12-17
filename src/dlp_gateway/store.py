@@ -25,6 +25,7 @@ from dlp_gateway.contracts import GatewayContext
 
 __all__ = [
     "InMemoryTokenStore",
+    "KnownValueTokenStore",
     "TOKEN_PATTERN",
     "TokenScope",
     "TokenStore",
@@ -96,6 +97,15 @@ class TokenStore(Protocol):
     def delete_scope(self, scope: TokenScope) -> None:
         """Forget every mapping of the scope; deleting twice is a no-op."""
         ...
+
+
+@runtime_checkable
+class KnownValueTokenStore(TokenStore, Protocol):
+    """A TokenStore that can also list its scope's values; free text needs it.
+
+    The gateway requires this only when a detector is given. Without one, any
+    TokenStore (the V0 interface) is accepted.
+    """
 
     def known_values(self, scope: TokenScope) -> tuple[tuple[str, str], ...]:
         """Return (category, value) pairs already tokenized in this scope only.

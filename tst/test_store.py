@@ -6,6 +6,7 @@ from dlp_gateway.contracts import GatewayContext
 from dlp_gateway.store import (
     TOKEN_PATTERN,
     InMemoryTokenStore,
+    KnownValueTokenStore,
     TokenScope,
     TokenStore,
     TokenStoreError,
@@ -379,6 +380,22 @@ class InterfaceTest(unittest.TestCase):
         self.assertIsInstance(InMemoryTokenStore(), TokenStore)
         self.assertIsInstance(_ConstantStore(), TokenStore)
         self.assertNotIsInstance({}, TokenStore)
+        self.assertIsInstance(InMemoryTokenStore(), KnownValueTokenStore)
+        self.assertIsInstance(_ConstantStore(), KnownValueTokenStore)
+
+    def test_v0_interface_store_is_a_token_store_only(self):
+        class V0Store:
+            def get_or_create(self, scope, category, value):
+                return f"[{category}_1_FAKE00]"
+
+            def resolve(self, scope, token):
+                return None
+
+            def delete_scope(self, scope):
+                return None
+
+        self.assertIsInstance(V0Store(), TokenStore)
+        self.assertNotIsInstance(V0Store(), KnownValueTokenStore)
 
     def test_callers_can_substitute_store(self):
         scope = _scope()

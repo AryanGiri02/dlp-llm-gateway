@@ -43,7 +43,7 @@ from dlp_gateway.detector import (
 )
 from dlp_gateway.gateway import gateway
 from dlp_gateway.policy import FieldPolicy, ToolContract
-from dlp_gateway.store import InMemoryTokenStore, TokenScope, TokenStore, find_tokens
+from dlp_gateway.store import InMemoryTokenStore, KnownValueTokenStore, TokenScope, find_tokens
 from dlp_gateway.trace import InMemoryTraceSink
 
 __all__ = ["DEMO_POLICY", "DemoSession", "default_detector", "main", "run_demo"]
@@ -149,7 +149,7 @@ class DemoSession:
         detector: Detector,
         *,
         out: TextIO,
-        store: TokenStore | None = None,
+        store: KnownValueTokenStore | None = None,
         repository: FakeHRRepository | None = None,
         model: Callable[..., Any] = scripted_model,
         tenant_id: str | None = None,
