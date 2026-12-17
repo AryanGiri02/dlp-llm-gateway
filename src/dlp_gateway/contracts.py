@@ -28,6 +28,7 @@ __all__ = [
     "ToolCall",
     "ToolMessage",
     "UserMessage",
+    "freeze_json",
     "to_plain",
 ]
 
@@ -94,6 +95,11 @@ def _enter_container(
     if len(path) >= MAX_JSON_DEPTH:
         raise ContractError(field_name, "nesting too deep")
     return path | {id(value)}
+
+
+def freeze_json(value: object) -> JsonValue:
+    """Return a validated, deep-frozen copy of a JSON value; raise ContractError."""
+    return _freeze_json(value, "value")
 
 
 def to_plain(value: JsonValue) -> object:

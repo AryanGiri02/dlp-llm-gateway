@@ -12,6 +12,7 @@ from dlp_gateway.contracts import (
     ToolCall,
     ToolMessage,
     UserMessage,
+    freeze_json,
     to_plain,
 )
 
@@ -239,6 +240,21 @@ class NestingLimitTest(unittest.TestCase):
         shared = {"id": 1}
         result = ToolMessage(tool_call_id="c1", content=[shared, shared])
         self.assertEqual(({"id": 1}, {"id": 1}), tuple(map(dict, result.content)))
+
+
+class FreezeJsonTest(unittest.TestCase):
+    def test_freezes_a_copy_and_rejects_invalid_values(self):
+        value = {"rows": [{"id": 1}]}
+        frozen = freeze_json(value)
+        value["rows"].append(2)
+        self.assertEqual(({"id": 1},), tuple(map(dict, frozen["rows"])))
+        with self.assertRaises(TypeError):
+            frozen["x"] = 1
+        for bad in ({SECRET}, float("nan"), _nested_lists(MAX_JSON_DEPTH + 1)):
+            with self.subTest(bad=type(bad).__name__):
+                with self.assertRaises(ContractError) as caught:
+                    freeze_json(bad)
+                self.assertNotIn(SECRET, str(caught.exception))
 
 
 class ToPlainTest(unittest.TestCase):
