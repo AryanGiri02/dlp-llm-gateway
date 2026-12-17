@@ -204,8 +204,9 @@ real URLs out of code, shell history and logs.
   requires a valid certificate and checks the host name by default. Its URL
   query could turn both off, so `from_url` rejects a URL that sets
   `ssl_cert_reqs`, `ssl_check_hostname` or `ssl_exclude_verify_flags`; other
-  TLS options, such as `ssl_ca_certs` for a private CA, pass through. This
-  repository does not test TLS or any multi-host setup.
+  TLS options, such as `ssl_ca_certs` for a private CA, pass through. TLS is
+  tested only by the opt-in live check (one recorded run on Upstash); no
+  multi-host setup is tested.
 - **Logging.** The adapter never logs. redis-py's own DEBUG records for a failed
   call include the server host, so `from_url` raises the `redis` logger to INFO
   (a stricter level you set is kept). If you inject your own client, keep the
