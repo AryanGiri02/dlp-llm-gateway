@@ -33,6 +33,9 @@ Built behind the existing Protocols; the default path is unchanged and offline:
 Deferred, not built:
 
 - A real-server and two-process proof for the Redis store.
+- An atomic Redis delete (a deletion marker checked by a Lua script or a
+  `WATCH` transaction), so a write racing `delete_scope` cannot keep raw values
+  when `idle_ttl_ms` is off.
 - A production trace sink adapter.
 - A local browser UI (it needs the gateway extracted into a service first).
 - Streaming and async support.

@@ -140,27 +140,71 @@ python -m pip install -e '.[redis]'
 ```
 
 ```python
+import os
+
 from dlp_gateway.redis_store import RedisTokenStore
 
-store = RedisTokenStore.from_url("redis://127.0.0.1:6379/0", idle_ttl_ms=3_600_000)
+# The URL carries the password: read it from the environment, never from code.
+store = RedisTokenStore.from_url(os.environ["DLP_REDIS_URL"], idle_ttl_ms=3_600_000)
 ```
 
-Put credentials only in an environment variable you read yourself, never in
-code.
+For a local server, `DLP_REDIS_URL` can be `redis://127.0.0.1:6379/0`. Keep
+real URLs out of code, shell history and logs.
 
 - **`idle_ttl_ms`.** `None` (the default) means no expiry. Otherwise it must be
   an integer from 1,000 to 2,592,000,000 ms (30 days). `get_or_create`,
   `resolve` and `known_values` refresh it; `delete_scope` never does. **Every
-  instance sharing a server must use the same value.**
+  instance sharing a server must use the same value.** Set it whenever more
+  than one instance can write to a session (see the delete race below).
+- **Bounded waits.** Each store instance holds one lock across its network
+  calls, so while one call waits on a slow server, every other session using
+  that instance waits too. `from_url` therefore passes its own limits to
+  redis-py instead of redis-py's defaults: `socket_timeout=2.0` and
+  `socket_connect_timeout=2.0` seconds (each above 0 and at most 30) and
+  `retries=1` (0-3, re-sent with no backoff). With a server that accepts the
+  connection and then never replies, one call fails closed after about
+  `(retries + 1) × socket_timeout`, about 4 seconds with the defaults (measured
+  with scaled-down timeouts on a loopback socket, not a real server). A server
+  that never accepts the connection is bounded the same way by
+  `socket_connect_timeout` (derived from redis-py's source, not measured). The URL
+  query string must not set `socket_timeout`, `socket_connect_timeout`,
+  `timeout`, `retry_on_timeout` or `retry_on_error`, because redis-py would let
+  them override these limits; such a URL is rejected. A client you build and
+  inject yourself keeps its own limits: a plain `redis.Redis()` makes up to 11
+  attempts with backoff (measured the same way), which with its 5-second
+  timeouts is about a minute per call (derived, not measured).
+- **Errors.** Invalid limits, a bad URL, a missing `redis` package and every
+  client or reply failure raise `TokenStoreError` with a fixed message and no
+  chained exception. A misspelled option is a normal Python `TypeError` naming
+  only the option.
+- **Delete race and retention.** `delete_scope` is a check followed by a delete,
+  not one transaction. If another instance writes to the same session while it
+  is being deleted, that write can recreate the session's key and its raw
+  value. With `idle_ttl_ms` set, that key expires after the idle time. Without
+  it, the raw value stays on the server until someone deletes it, even though
+  the session was closed. Old placeholders are never re-bound to another value,
+  and no other session can read the data. A real fix (a deletion marker checked
+  atomically by a Lua script or a `WATCH` transaction) is deferred.
 - **Permanent keys.** The tag set and the per-tag counter keys are never deleted
   or expired, so a placeholder can never be re-bound to another value. They use
   roughly 100-200 bytes per session, kept forever (an estimate).
-- **Retries.** redis-py's default client may resend a command after a connection
-  error. The adapter itself never retries, and a resent write is safe because
-  the write is verified by reading it back.
+- **Retries are safe.** A re-sent write is verified by reading it back, so
+  redis-py re-sending a command after a connection error cannot bind a token
+  twice.
+- **Deployment.** The server holds raw values, so it is part of the trust
+  boundary. For one host, bind it to `127.0.0.1`. Several hosts sharing one
+  server need TLS (`rediss://` URLs; redis-py 8.2.1 requires a valid
+  certificate and checks the host name by default), a dedicated ACL user
+  with a strong password instead of the `default` user, and a private network with the port allowed only from the
+  gateway hosts, never from the internet. This repository does not test any
+  multi-host setup.
+- **Logging.** The adapter never logs. redis-py's own DEBUG records for a failed
+  call include the server host, so `from_url` raises the `redis` logger to INFO
+  (a stricter level you set is kept). If you inject your own client, keep the
+  `redis` logger at INFO or higher yourself.
 - **Evidence:** the shared store contract, races and expiry tests run against an
-  in-process fake that models redis-py 8.2.1 reply types; no real server or
-  multi-process run is part of this repository's evidence.
+  in-process fake that models redis-py 8.2.1 reply types and signatures; no
+  real server or multi-process run is part of this repository's evidence.
 
 ## Acceptance coverage
 
