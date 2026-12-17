@@ -132,7 +132,6 @@ def gateway(
         raise GatewayError("invalid gateway configuration")
     try:
         free_text = None if detector is None else FreeTextProtector(detector, store)
-        validator = MessageProtector(policy, _DryRunStore())
         protector = MessageProtector(policy, store)
         rehydrator = ToolCallRehydrator(store)
         recorder = TraceRecorder(trace_sink)
