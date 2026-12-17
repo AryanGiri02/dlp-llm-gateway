@@ -39,10 +39,17 @@ closed until a free-text detector exists.
 
 Free text: pass detector= (V1, e.g. a CompositeDetector of PatternDetector
 and PresidioDetector) to protect system, user and assistant content and
-plain-text tool results. Every text is analyzed first; only when all of it
-and all structured data validate are tokens minted, so a detector failure
-fails closed before the model or the trace. Existing placeholders are kept,
-and the same value gets the same token in text and in structured data.
+plain-text tool results. Structured data is validated first (recording the
+values it will tokenize), then every text is analyzed: values already
+tokenized in this scope, or about to be, are found as exact literals before
+the detectors run, so a name seen once is caught again even when Presidio
+misses it. Only when all text and structured data pass are tokens minted, so
+a detector failure fails closed before the model or the trace. Existing
+placeholders are kept, and the same value gets the same token in text and in
+structured data. Structured fields whose policy rule is allow follow the
+policy and are not scanned as free text. A plain-text tool result that starts
+with "[" or "{" is treated as JSON and fails closed if it is not valid JSON
+(for example "[error] ..."), even with a detector.
 Without a detector (V0) free text is not scanned: raw PII typed there reaches
 the model and, when the call has findings, the trace, and plain-text tool
 results fail closed. V0 alone therefore does not meet F1 or AC7.
@@ -136,9 +143,11 @@ def gateway(
         context = _context(ctx)
         scope = TokenScope.from_context(context)
         history = _normalize_messages(messages)
-        plans = _plan_free_text(history, free_text)
-        keep_text = None if plans is None else (lambda index, text: text)
-        _protect_messages(history, validator, scope, keep_text)
+        dry_store = _DryRunStore()
+        call_validator = MessageProtector(policy, dry_store)
+        keep_text = None if free_text is None else (lambda index, text: text)
+        _protect_messages(history, call_validator, scope, keep_text)
+        plans = _plan_free_text(history, free_text, scope, dry_store.planned)
         protect_text = None
         if plans is not None:
             def protect_text(index: int, text: str) -> str:
@@ -163,7 +172,7 @@ def gateway(
         for call in response.tool_calls:
             try:
                 _protect_structured(
-                    call.arguments, validator, scope, call.name, Direction.TOOL_INPUT,
+                    call.arguments, call_validator, scope, call.name, Direction.TOOL_INPUT,
                     "malformed tool call arguments",
                 )
             except GatewayError as error:
@@ -180,10 +189,17 @@ def gateway(
 
 
 class _DryRunStore:
-    """Token store for the validation pass: mints nothing, resolves nothing."""
+    """Validation-pass store: mints nothing, records what would be tokenized."""
+
+    def __init__(self) -> None:
+        self.planned: list[tuple[str, str]] = []
 
     def get_or_create(self, scope: TokenScope, category: str, value: str) -> str:
+        self.planned.append((category, value))
         return f"[{category}_1_DRYRUN]"
+
+    def known_values(self, scope: TokenScope) -> tuple[tuple[str, str], ...]:
+        return ()
 
     def resolve(self, scope: TokenScope, token: object) -> str | None:
         return None
@@ -271,14 +287,17 @@ def _free_texts(history: list[tuple[Message, frozenset[str] | None]]) -> list[tu
 
 
 def _plan_free_text(
-    history: list[tuple[Message, frozenset[str] | None]], free_text: FreeTextProtector | None
+    history: list[tuple[Message, frozenset[str] | None]],
+    free_text: FreeTextProtector | None,
+    scope: TokenScope,
+    planned: list[tuple[str, str]],
 ) -> dict[int, tuple[Detection, ...]] | None:
     if free_text is None:
         return None
     plans = {}
     for index, text in _free_texts(history):
         try:
-            plans[index] = free_text.plan(text)
+            plans[index] = free_text.plan(text, scope, planned)
         except FreeTextError as error:
             raise GatewayError(f"free-text protection failed: {error.reason}") from None
     return plans

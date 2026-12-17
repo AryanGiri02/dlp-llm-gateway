@@ -97,6 +97,14 @@ class TokenStore(Protocol):
         """Forget every mapping of the scope; deleting twice is a no-op."""
         ...
 
+    def known_values(self, scope: TokenScope) -> tuple[tuple[str, str], ...]:
+        """Return (category, value) pairs already tokenized in this scope only.
+
+        A read-only snapshot in a stable order, used to find those exact values
+        again in free text; it never includes tokens or other scopes' values.
+        """
+        ...
+
 
 def _random_tag() -> str:
     return "".join(secrets.choice(_TAG_ALPHABET) for _ in range(TAG_LENGTH))
@@ -160,6 +168,12 @@ class InMemoryTokenStore:
         _check_scope(scope)
         with self._lock:
             self._scopes.pop(scope, None)
+
+    def known_values(self, scope: TokenScope) -> tuple[tuple[str, str], ...]:
+        _check_scope(scope)
+        with self._lock:
+            state = self._scopes.get(scope)
+            return () if state is None else tuple(sorted(state.token_by_value))
 
     def _new_tag(self, scope: TokenScope) -> str:
         # Caller holds self._lock.

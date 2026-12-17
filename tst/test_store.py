@@ -235,6 +235,59 @@ class TagTest(unittest.TestCase):
         self.assertNotIn("tenant-other", str(caught.exception))
 
 
+class KnownValuesTest(unittest.TestCase):
+    def test_snapshot_is_scoped_sorted_and_value_only(self):
+        store = InMemoryTokenStore()
+        scope, other = _scope(), _scope(session="session-other")
+        token = store.get_or_create(scope, "NAME", "Zed")
+        store.get_or_create(scope, "EMAIL", "a@hr.test")
+        store.get_or_create(scope, "NAME", "Alice")
+        store.get_or_create(scope, "NAME", "Zed")
+        store.get_or_create(other, "NAME", "Bob")
+        snapshot = store.known_values(scope)
+        self.assertEqual((("EMAIL", "a@hr.test"), ("NAME", "Alice"), ("NAME", "Zed")), snapshot)
+        self.assertIsInstance(snapshot, tuple)
+        self.assertNotIn(token, repr(snapshot))
+        self.assertEqual((("NAME", "Bob"),), store.known_values(other))
+        self.assertEqual((), store.known_values(_scope(tenant="tenant-unused")))
+
+    def test_snapshot_is_not_live_and_empties_after_delete(self):
+        store = InMemoryTokenStore()
+        scope = _scope()
+        store.get_or_create(scope, "NAME", "Alice")
+        snapshot = store.known_values(scope)
+        store.get_or_create(scope, "NAME", "Bob")
+        self.assertEqual((("NAME", "Alice"),), snapshot)
+        store.delete_scope(scope)
+        self.assertEqual((), store.known_values(scope))
+        with self.assertRaises(TokenStoreError):
+            store.known_values((TENANT, SESSION))
+
+    def test_known_values_is_safe_under_concurrent_writes(self):
+        store = InMemoryTokenStore()
+        scope = _scope()
+        barrier = threading.Barrier(4)
+        snapshots = []
+
+        def writer(offset):
+            barrier.wait()
+            for index in range(100):
+                store.get_or_create(scope, "NAME", f"person-{offset}-{index}")
+
+        def reader():
+            barrier.wait()
+            for _ in range(100):
+                snapshots.append(len(store.known_values(scope)))
+
+        threads = [threading.Thread(target=writer, args=(w,)) for w in range(3)] + [threading.Thread(target=reader)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(300, len(store.known_values(scope)))
+        self.assertEqual(sorted(snapshots), snapshots)
+
+
 class FindTokensTest(unittest.TestCase):
     def test_finds_embedded_tokens_in_order_with_repeats(self):
         text = "Hi [NAME_1_K7P4D2], mail ([EMAIL_2_QW3RT9])![NAME_1_K7P4D2].[GOV_ID_12_ZX8CV7]"
@@ -312,6 +365,9 @@ class _ConstantStore:
 
     def delete_scope(self, scope):
         self.deleted.append(scope)
+
+    def known_values(self, scope):
+        return ()
 
 
 def _round_trip(store: TokenStore, scope, value):

@@ -88,6 +88,11 @@ KNOWN_GAPS: tuple[str, ...] = (
     "non-Latin names (for example Polish diacritics or CJK) are missed by en_core_web_sm",
     "capitalized non-names (for example a department such as Platform) can be flagged as NAME",
     "there is no Presidio entity for internal system ids (SYS_ID)",
+    "a PERSON span can swallow a neighbouring word (for example a leading verb)",
+    "id-like strings such as E-12345, E-1001-X or ABC-1234 can be flagged as NAME",
+    "the local E-#### SYS_ID pattern also matches other E-#### codes (for example invoice numbers)",
+    "a bare 555-0100 without the +1 prefix is not detected",
+    "SSNs Presidio considers invalid, such as 123-45-6789, are not detected",
 )
 """Measured best-effort limits; cover required synthetic formats with patterns."""
 

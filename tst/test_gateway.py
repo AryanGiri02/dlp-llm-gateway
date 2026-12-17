@@ -130,6 +130,10 @@ class _SpyStore:
     def delete_scope(self, scope):
         self.inner.delete_scope(scope)
 
+    def known_values(self, scope):
+        self.events.append("store.known_values")
+        return self.inner.known_values(scope)
+
 
 class _SpySink(InMemoryTraceSink):
     def __init__(self, events, fail_on=None):
@@ -642,7 +646,7 @@ class FreeTextGatewayTest(_GatewayTestCase):
                 model = _FakeModel(lambda m: self.fail("model must not be called"))
                 wrapped = self.wrap(model, store=_SpyStore(events), sink=_SpySink(events), detector=detector)
                 self.assert_gateway_error(lambda: wrapped(_history() + [{"role": "user", "content": F1_TEXT}], TOOLS, CTX), reason)
-                self.assertEqual([], events)
+                self.assertEqual([], [e for e in events if e != "store.known_values"])
 
     def test_detection_runs_before_any_token_is_minted(self):
         events = _Events()
@@ -665,6 +669,52 @@ class FreeTextGatewayTest(_GatewayTestCase):
         before = (copy.deepcopy(history), copy.deepcopy(tools))
         self.wrap(_FakeModel(lambda m: {"content": "ok"}), detector=_v1_detector())(history, tools, CTX)
         self.assertEqual(before, (history, tools))
+
+    def test_known_values_are_caught_when_the_detector_misses_them(self):
+        class MissesEverything:
+            def detect(self, text):
+                return DetectionResult(len(text))
+
+        first = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(first, detector=MissesEverything())(_history(), TOOLS, CTX)
+        later = [
+            {"role": "user", "content": f"Is {NAME} still on file? Mail {EMAIL}."},
+            {"role": "assistant", "content": f"{NAME} is on file."},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c9", "name": "get_status", "arguments": {"scope": "open"}}]},
+            {"role": "tool", "tool_call_id": "c9", "content": f"Employee {NAME} not found."},
+        ]
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model, detector=MissesEverything())(later, TOOLS, {**CTX, "run_id": "run-2"})
+        seen = model.received[0][0]
+        self.assertNotIn(NAME, seen)
+        self.assertNotIn(EMAIL, seen)
+        self.assertNotIn(NAME, self.trace_text())
+        sent = json.loads(seen)
+        self.assertEqual("Is [NAME_1_AAAAAA] still on file? Mail [EMAIL_1_AAAAAA].", sent[0]["content"])
+        self.assertEqual("[NAME_1_AAAAAA] is on file.", sent[1]["content"])
+        self.assertEqual("Employee [NAME_1_AAAAAA] not found.", sent[3]["content"])
+
+    def test_values_tokenized_in_the_same_call_are_known_to_free_text(self):
+        class MissesEverything:
+            def detect(self, text):
+                return DetectionResult(len(text))
+
+        history = _history() + [{"role": "user", "content": f"Is {NAME} the right person?"}]
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model, detector=MissesEverything())(history, TOOLS, CTX)
+        sent = json.loads(model.received[0][0])
+        self.assertEqual(sent[3]["content"]["name"], "[NAME_1_AAAAAA]")
+        self.assertEqual("Is [NAME_1_AAAAAA] the right person?", sent[4]["content"])
+
+    def test_known_values_never_cross_tenants(self):
+        class MissesEverything:
+            def detect(self, text):
+                return DetectionResult(len(text))
+
+        self.wrap(_FakeModel(lambda m: {"content": "ok"}), detector=MissesEverything())(_history(), TOOLS, CTX)
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model, detector=MissesEverything())([{"role": "user", "content": f"Who is {NAME}?"}], TOOLS, {**CTX, "tenant_id": "tenant-other"})
+        self.assertIn(NAME, model.received[0][0])
 
     def test_invalid_detector_is_a_configuration_error(self):
         self.assert_gateway_error(lambda: self.wrap(_FakeModel(lambda m: {}), detector=object()), "invalid gateway configuration")
@@ -711,6 +761,21 @@ class RealPresidioGatewaySmokeTest(_GatewayTestCase):
             self.assertIn(kept, seen)
         categories = {TOKEN_PATTERN.fullmatch(t).group("category") for t in find_tokens(seen)}
         self.assertEqual({"NAME", "EMAIL", "PHONE", "SYS_ID"}, categories)
+
+    def test_known_value_missed_by_presidio_is_reused(self):
+        detector = CompositeDetector(PatternDetector(), PresidioDetector.from_spacy_model())
+        wrapped = self.wrap(_FakeModel(lambda m: {"content": "ok"}), detector=detector)
+        record = {**_record(), "name": "Blake Sample"}
+        wrapped(_history(record=record), TOOLS, CTX)
+        model = _FakeModel(lambda m: {"content": "ok"})
+        later = [
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c9", "name": "get_status", "arguments": {"scope": "open"}}]},
+            {"role": "tool", "tool_call_id": "c9", "content": "Employee Blake Sample not found."},
+            {"role": "user", "content": "Make Alice Jones and Blake Sample contacts."},
+        ]
+        self.wrap(model, detector=detector)(later, TOOLS, {**CTX, "run_id": "run-2"})
+        self.assertNotIn("Blake Sample", model.received[0][0])
+        self.assertNotIn("Blake Sample", self.trace_text())
 
 
 class FailClosedTest(_GatewayTestCase):

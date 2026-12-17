@@ -7,6 +7,16 @@ and any detection is clipped around them. Tokens are minted in reading order
 and spans replaced right to left, so earlier offsets stay valid. The same value in the same scope and category gets
 the same token as in structured data.
 
+Before any detector runs, a known-value sweep finds values the scope has
+already tokenized (TokenStore.known_values, optionally plus values the caller
+is about to tokenize) as exact literals: no case folding or fuzzy matching,
+longest value first, and a match must not continue an alphanumeric word at
+either end ("Blake Sample" does not match inside "Blake Samples"). Those spans
+keep their stored category and are blanked before the external detectors run,
+so a name Presidio misses is still caught once the scope has seen it, and
+other scopes' values are never consulted. Detector spans are clipped around
+known spans and placeholders.
+
 Detection and replacement are separate steps (plan, then apply) so a caller
 can detect everything first and mint tokens only once all text is known good.
 Results hold the protected text and category counts; errors carry fixed
@@ -15,7 +25,7 @@ reasons only. Nothing is logged or stored here.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -50,26 +60,56 @@ class FreeTextProtector:
         self._detector = detector
         self._store = store
 
-    def plan(self, text: str) -> tuple[Detection, ...]:
-        """Return the spans to replace in text; nothing is minted."""
+    def plan(
+        self,
+        text: str,
+        scope: TokenScope,
+        extra_known: Iterable[tuple[str, str]] = (),
+    ) -> tuple[Detection, ...]:
+        """Return the spans to replace in text, in order; nothing is minted.
+
+        extra_known adds (category, value) pairs the caller will tokenize in
+        the same step, so they are matched like values already in the store.
+        """
         if not isinstance(text, str):
             raise FreeTextError("text: expected a string")
+        if not isinstance(scope, TokenScope):
+            raise FreeTextError("missing token scope")
         if not text:
             return ()
         placeholders = [(m.start(), m.end()) for m in TOKEN_PATTERN.finditer(text)]
-        masked = text
-        for start, end in placeholders:
-            masked = masked[:start] + " " * (end - start) + masked[end:]
+        masked = _blank(text, placeholders)
+        known = _known_spans(masked, self._known(scope, extra_known))
+        masked = _blank(masked, [(d.start, d.end) for d in known])
         try:
             result = self._detector.detect(masked)
         except Exception:
             raise FreeTextError("detector failure") from None
         if not isinstance(result, DetectionResult) or result.text_length != len(text):
             raise FreeTextError("malformed detection")
-        spans: list[Detection] = []
+        blocked = placeholders + [(d.start, d.end) for d in known]
+        spans = list(known)
         for detection in result.detections:
-            spans.extend(_outside(detection, placeholders, text))
-        return tuple(spans)
+            spans.extend(_outside(detection, blocked, text))
+        return tuple(sorted(spans, key=lambda d: d.start))
+
+    def _known(
+        self, scope: TokenScope, extra: Iterable[tuple[str, str]]
+    ) -> list[tuple[str, str]]:
+        try:
+            pairs = list(self._store.known_values(scope)) + list(extra)
+        except Exception:
+            raise FreeTextError("token store failure") from None
+        for pair in pairs:
+            if not (
+                isinstance(pair, tuple)
+                and len(pair) == 2
+                and all(isinstance(part, str) for part in pair)
+            ):
+                raise FreeTextError("token store failure")
+        # Longest value first, then category and value, for a stable result.
+        unique = {(category, value) for category, value in pairs if value}
+        return sorted(unique, key=lambda pair: (-len(pair[1]), pair[0], pair[1]))
 
     def apply(
         self, text: str, spans: tuple[Detection, ...], scope: TokenScope
@@ -105,7 +145,44 @@ class FreeTextProtector:
 
     def protect(self, text: str, scope: TokenScope) -> FreeTextResult:
         """Plan and apply in one step."""
-        return self.apply(text, self.plan(text), scope)
+        return self.apply(text, self.plan(text, scope), scope)
+
+
+def _blank(text: str, ranges: list[tuple[int, int]]) -> str:
+    """Replace each range with spaces of the same length (offsets are kept)."""
+    for start, end in ranges:
+        text = text[:start] + " " * (end - start) + text[end:]
+    return text
+
+
+def _known_spans(masked: str, known: list[tuple[str, str]]) -> list[Detection]:
+    """Find exact known values in masked text; earlier (longer) values win.
+
+    Pairs whose category is not a detection category (a custom policy
+    category) are skipped, so they rely on the detectors as before.
+    """
+    claimed: list[Detection] = []
+    for category, value in known:
+        try:
+            Detection(0, 1, category)
+        except DetectorError:
+            continue
+        start = masked.find(value)
+        while start != -1:
+            end = start + len(value)
+            if _at_boundary(masked, start, end) and not any(
+                start < other.end and other.start < end for other in claimed
+            ):
+                claimed.append(Detection(start, end, category))
+            start = masked.find(value, start + 1)
+    return claimed
+
+
+def _at_boundary(text: str, start: int, end: int) -> bool:
+    """A match must not extend an alphanumeric word on either side."""
+    before = start > 0 and text[start - 1].isalnum() and text[start].isalnum()
+    after = end < len(text) and text[end].isalnum() and text[end - 1].isalnum()
+    return not (before or after)
 
 
 def _outside(
