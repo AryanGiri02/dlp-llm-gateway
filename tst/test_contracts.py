@@ -1,15 +1,26 @@
 import dataclasses
+import json
 import unittest
 
 from dlp_gateway.contracts import (
+    MAX_JSON_DEPTH,
     AssistantMessage,
     ContractError,
     GatewayContext,
     ModelResponse,
+    SystemMessage,
     ToolCall,
     ToolMessage,
     UserMessage,
+    to_plain,
 )
+
+
+def _nested_lists(depth):
+    value = "leaf"
+    for _ in range(depth):
+        value = [value]
+    return value
 
 SECRET = "alice@example.com"
 
@@ -64,10 +75,21 @@ class ToolCallTest(unittest.TestCase):
                     ToolCall(arguments={}, **kwargs)
                 self.assertEqual(field_name, caught.exception.field_name)
 
+    def test_string_arguments_are_kept_verbatim(self):
+        for label, arguments in (
+            ("valid_json", f'{{"email": "{SECRET}"}}'),
+            ("invalid_json", '{not json'),
+            ("empty", ""),
+        ):
+            with self.subTest(case=label):
+                call = ToolCall(id="c", name="n", arguments=arguments)
+                self.assertIs(arguments, call.arguments)
+
     def test_invalid_arguments_raise_contract_error_without_value(self):
         cases = {
-            "json_string": f'{{"email": "{SECRET}"}}',
             "list": [SECRET],
+            "number": 3,
+            "bytes": SECRET.encode(),
             "none": None,
             "non_string_key": {1: SECRET},
             "unsupported_leaf": {"email": {SECRET}},
@@ -121,8 +143,15 @@ class MessageTest(unittest.TestCase):
 
     def test_tool_message_rejects_non_json_content_without_value(self):
         with self.assertRaises(ContractError) as caught:
-            ToolMessage(tool_call_id="c1", content={"email": object()})
+            ToolMessage(tool_call_id="c1", content={"email": {SECRET}})
         self.assertEqual("tool_message.content", caught.exception.field_name)
+        self.assertNotIn(SECRET, str(caught.exception))
+
+    def test_system_message_requires_text(self):
+        self.assertEqual("be brief", SystemMessage(content="be brief").content)
+        with self.assertRaises(ContractError) as caught:
+            SystemMessage(content=["be brief"])
+        self.assertEqual("system_message.content", caught.exception.field_name)
 
     def test_tool_message_content_is_isolated_from_caller(self):
         content = {"rows": [1]}
@@ -167,6 +196,89 @@ class ModelResponseTest(unittest.TestCase):
         self.assertEqual((), ModelResponse().tool_calls)
         with self.assertRaises(dataclasses.FrozenInstanceError):
             response.content = "changed"
+
+
+class NestingLimitTest(unittest.TestCase):
+    def test_nesting_at_limit_is_accepted(self):
+        result = ToolMessage(tool_call_id="c1", content=_nested_lists(MAX_JSON_DEPTH))
+        self.assertIsInstance(result.content, tuple)
+
+    def test_nesting_past_limit_raises_contract_error(self):
+        for depth in (MAX_JSON_DEPTH + 1, 5000):
+            with self.subTest(depth=depth):
+                with self.assertRaises(ContractError) as caught:
+                    ToolMessage(tool_call_id="c1", content=_nested_lists(depth))
+                self.assertEqual("nesting too deep", caught.exception.reason)
+
+    def test_deep_arguments_object_raises_contract_error(self):
+        arguments = {}
+        inner = arguments
+        for _ in range(5000):
+            inner["k"] = {}
+            inner = inner["k"]
+        with self.assertRaises(ContractError) as caught:
+            ToolCall(id="c", name="n", arguments=arguments)
+        self.assertEqual("tool_call.arguments", caught.exception.field_name)
+
+    def test_cyclic_values_raise_contract_error_without_value(self):
+        cyclic_dict = {"email": SECRET}
+        cyclic_dict["self"] = cyclic_dict
+        cyclic_list = [SECRET]
+        cyclic_list.append(cyclic_list)
+        for label, build in (
+            ("dict", lambda: ToolCall(id="c", name="n", arguments=cyclic_dict)),
+            ("list", lambda: ToolMessage(tool_call_id="c1", content=cyclic_list)),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(ContractError) as caught:
+                    build()
+                self.assertEqual("cyclic value", caught.exception.reason)
+                self.assertNotIn(SECRET, str(caught.exception))
+
+    def test_shared_non_cyclic_reference_is_accepted(self):
+        shared = {"id": 1}
+        result = ToolMessage(tool_call_id="c1", content=[shared, shared])
+        self.assertEqual(({"id": 1}, {"id": 1}), tuple(map(dict, result.content)))
+
+
+class ToPlainTest(unittest.TestCase):
+    def test_frozen_values_convert_to_plain_json_and_round_trip(self):
+        original = {
+            "employee": {"name": "Alice", "tags": ["a", "b"], "manager": None},
+            "rows": [{"id": 1, "ratio": 0.5, "active": True}],
+        }
+        call = ToolCall(id="c", name="n", arguments=original)
+        plain = to_plain(call.arguments)
+        self.assertEqual(original, plain)
+        self.assertIs(dict, type(plain))
+        self.assertIs(list, type(plain["employee"]["tags"]))
+        self.assertEqual(original, json.loads(json.dumps(plain)))
+        rebuilt = ToolCall(id="c", name="n", arguments=json.loads(json.dumps(plain)))
+        self.assertEqual(plain, to_plain(rebuilt.arguments))
+
+    def test_primitives_and_string_arguments_are_unchanged(self):
+        for value in (None, True, 3, 0.5, "text", '{not json'):
+            with self.subTest(value=value):
+                self.assertEqual(value, to_plain(value))
+
+    def test_plain_copy_is_independent_of_contract(self):
+        result = ToolMessage(tool_call_id="c1", content={"rows": [1]})
+        plain = to_plain(result.content)
+        plain["rows"].append(2)
+        self.assertEqual((1,), result.content["rows"])
+
+    def test_non_json_value_raises_contract_error(self):
+        with self.assertRaises(ContractError) as caught:
+            to_plain({SECRET})
+        self.assertNotIn(SECRET, str(caught.exception))
+
+    def test_cyclic_or_deep_input_raises_contract_error(self):
+        cyclic = {"email": SECRET}
+        cyclic["self"] = cyclic
+        for label, value in (("cyclic", cyclic), ("deep", _nested_lists(5000))):
+            with self.subTest(case=label):
+                with self.assertRaises(ContractError):
+                    to_plain(value)
 
 
 if __name__ == "__main__":

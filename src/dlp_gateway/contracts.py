@@ -4,6 +4,9 @@ Values are validated and deep-frozen at construction: JSON objects become
 read-only mappings and JSON arrays become tuples, so a contract never shares
 mutable state with its caller. Errors name the field and a fixed reason only,
 never the offending value.
+
+JSON nesting is limited to MAX_JSON_DEPTH containers, and cyclic input is
+rejected, so malformed input raises ContractError instead of RecursionError.
 """
 
 from __future__ import annotations
@@ -18,12 +21,18 @@ __all__ = [
     "ContractError",
     "GatewayContext",
     "JsonValue",
+    "MAX_JSON_DEPTH",
     "Message",
     "ModelResponse",
+    "SystemMessage",
     "ToolCall",
     "ToolMessage",
     "UserMessage",
+    "to_plain",
 ]
+
+MAX_JSON_DEPTH = 64
+"""Maximum number of nested JSON objects/arrays accepted in one value."""
 
 type JsonValue = (
     None | bool | int | float | str | tuple[JsonValue, ...] | Mapping[str, JsonValue]
@@ -45,7 +54,9 @@ def _require_identifier(value: object, field_name: str) -> str:
     return value
 
 
-def _freeze_json(value: object, field_name: str) -> JsonValue:
+def _freeze_json(
+    value: object, field_name: str, path: frozenset[int] = frozenset()
+) -> JsonValue:
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
@@ -53,21 +64,63 @@ def _freeze_json(value: object, field_name: str) -> JsonValue:
             raise ContractError(field_name, "non-finite number")
         return value
     if isinstance(value, (list, tuple)):
-        return tuple(_freeze_json(item, field_name) for item in value)
+        inner = _enter_container(value, field_name, path)
+        return tuple(_freeze_json(item, field_name, inner) for item in value)
     if isinstance(value, Mapping):
-        return _freeze_object(value, field_name)
+        return _freeze_object(value, field_name, path)
     raise ContractError(field_name, "not a JSON-native value")
 
 
-def _freeze_object(value: object, field_name: str) -> Mapping[str, JsonValue]:
+def _freeze_object(
+    value: object, field_name: str, path: frozenset[int] = frozenset()
+) -> Mapping[str, JsonValue]:
     if not isinstance(value, Mapping):
         raise ContractError(field_name, "not a JSON object")
+    inner = _enter_container(value, field_name, path)
     frozen: dict[str, JsonValue] = {}
     for key, item in value.items():
         if not isinstance(key, str):
             raise ContractError(field_name, "non-string object key")
-        frozen[key] = _freeze_json(item, field_name)
+        frozen[key] = _freeze_json(item, field_name, inner)
     return MappingProxyType(frozen)
+
+
+def _enter_container(
+    value: object, field_name: str, path: frozenset[int]
+) -> frozenset[int]:
+    """Return the container path extended by value, rejecting cycles and depth."""
+    if id(value) in path:
+        raise ContractError(field_name, "cyclic value")
+    if len(path) >= MAX_JSON_DEPTH:
+        raise ContractError(field_name, "nesting too deep")
+    return path | {id(value)}
+
+
+def to_plain(value: JsonValue) -> object:
+    """Return a fresh plain copy of a JSON value: mappings to dicts, tuples to lists.
+
+    Use it on contract payloads such as ToolCall.arguments or ToolMessage.content
+    before json.dumps or returning data to callers. Primitives are unchanged.
+    The value is validated first, so depth and cycle limits apply here too.
+    """
+    return _thaw(_freeze_json(value, "value"))
+
+
+def _thaw(value: JsonValue) -> object:
+    if isinstance(value, Mapping):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw(item) for item in value]
+    return value
+
+
+def _freeze_arguments(value: object, field_name: str) -> Mapping[str, JsonValue] | str:
+    # A string is kept verbatim, valid JSON or not; the codec decides later.
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        return _freeze_object(value, field_name)
+    raise ContractError(field_name, "not a JSON object or string")
 
 
 def _optional_text(value: object, field_name: str) -> str | None:
@@ -101,18 +154,32 @@ class GatewayContext:
 
 @dataclass(frozen=True, slots=True)
 class ToolCall:
-    """A tool invocation requested by the model; arguments is a JSON object."""
+    """A tool invocation requested by the model.
+
+    arguments is a JSON object, or a string kept verbatim (valid JSON or not).
+    """
 
     id: str
     name: str
-    arguments: Mapping[str, JsonValue]
+    arguments: Mapping[str, JsonValue] | str
 
     def __post_init__(self) -> None:
         _require_identifier(self.id, "tool_call.id")
         _require_identifier(self.name, "tool_call.name")
         object.__setattr__(
-            self, "arguments", _freeze_object(self.arguments, "tool_call.arguments")
+            self, "arguments", _freeze_arguments(self.arguments, "tool_call.arguments")
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SystemMessage:
+    """Instructions set by the agent for the model."""
+
+    content: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.content, str):
+            raise ContractError("system_message.content", "not text")
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,7 +223,7 @@ class ToolMessage:
         )
 
 
-type Message = UserMessage | AssistantMessage | ToolMessage
+type Message = SystemMessage | UserMessage | AssistantMessage | ToolMessage
 
 
 @dataclass(frozen=True, slots=True)
