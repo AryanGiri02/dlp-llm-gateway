@@ -1,5 +1,6 @@
 import dataclasses
 import re
+import unicodedata
 import unittest
 from types import SimpleNamespace
 
@@ -287,6 +288,26 @@ class KnownValueSweepTest(unittest.TestCase):
         text = "Set [NAME_1_ZZZZZZ] as contact - call (soon). Done.\tOK"
         self.assertEqual(text, self.protect(text).text)
         self.assertEqual((), self.protector.plan(text, self.scope, [("NAME", " "), ("NAME", ".")]))
+
+    def test_sweep_matches_exact_literals_only(self):
+        """Documented best-effort limit: no case, inner-space or Unicode folding."""
+        for text in (
+            "Ask BLAKE SAMPLE today.",
+            "Ask blake sample today.",
+            "Ask Blake\u00a0Sample today.",
+            "Ask Blake\nSample today.",
+            "Ask Blake\u2009Sample today.",
+            "Ask Blake\u200bSample today.",
+            "Ask Bl\u200bake Sample today.",
+        ):
+            with self.subTest(text=repr(text)):
+                self.assertEqual(text, self.protect(text).text)
+        nfc = unicodedata.normalize("NFC", "Jos\u00e9 N\u00fa\u00f1ez")
+        nfd = unicodedata.normalize("NFD", nfc)
+        nfc_token = self.store.inner.get_or_create(self.scope, "NAME", nfc)
+        self.assertEqual(f"Ask {nfc_token} today.", self.protect(f"Ask {nfc} today.").text)
+        self.assertEqual(f"Ask {nfd} today.", self.protect(f"Ask {nfd} today.").text)
+        self.assertEqual(f"Ask {self.name_token} today.", self.protect("Ask Blake Sample today.").text)
 
     def test_known_value_matches_never_overlap_placeholders(self):
         # "a", the blanked placeholder plus its two spaces, then "b".

@@ -54,6 +54,18 @@ problem.
   can be missed; capitalized non-names (for example a department) and id-like
   strings can be flagged as names; a person span can swallow a neighbouring
   word; bare `555-0100` and SSNs Presidio considers invalid are missed.
+- **The known-value sweep matches exact text only.** A value the scope has
+  already tokenized is found again only when typed exactly as stored (apart
+  from leading and trailing whitespace and zero-width characters). It is not
+  found in another case (`BLAKE SAMPLE`, `blake sample`), with different
+  whitespace or format characters inside it (a no-break space, line break,
+  thin or ideographic space, or zero-width character between or inside
+  words), or in another Unicode normalization form (a decomposed `é` when the
+  composed one was stored). The detectors can miss these variants too: the
+  contact-slot rule expects words separated by spaces or tabs, and Presidio
+  misses several of them. Such a variant then reaches the model on that
+  mention. There is no fuzzy or case-folded identity matching on purpose,
+  because it would also redact unrelated text.
 - **Over-redaction is possible.** The email pattern is generic, the `E-####`
   pattern also matches other codes, a capitalized multi-word phrase placed in an
   emergency-contact slot (for example a team name) is treated as a name, and the

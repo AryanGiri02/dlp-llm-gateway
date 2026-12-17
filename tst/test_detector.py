@@ -370,7 +370,7 @@ class PrivacyDefaultsTest(unittest.TestCase):
 
     def test_known_gaps_are_documented_without_values(self):
         joined = " ".join(KNOWN_GAPS)
-        for gap in (".test", "555-01xx", "000", "lower-case", "non-Latin", "SYS_ID"):
+        for gap in (".test", "555-01xx", "000", "lower-case", "non-Latin", "SYS_ID", "no-break space", "zero-width", "exact text only", "another case", "normalization"):
             self.assertIn(gap, joined)
 
 

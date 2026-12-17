@@ -96,6 +96,10 @@ KNOWN_GAPS: tuple[str, ...] = (
     "SSNs Presidio considers invalid, such as 123-45-6789, are not detected",
     "multi-word names in emergency-contact sentences (for example 'for X as emergency contact', "
     "'Please make X my emergency contact') are often not tagged PERSON; ContactNameDetector covers these frames",
+    "a name with a no-break space, line break, thin or ideographic space, or zero-width character inside it "
+    "can be missed; ContactNameDetector only accepts spaces and tabs between words",
+    "the known-value sweep matches exact text only: a stored value typed in another case, with other inner "
+    "whitespace or format characters, or in another Unicode normalization form (NFD vs NFC) is not swept",
 )
 """Measured best-effort limits; cover required synthetic formats with patterns."""
 
