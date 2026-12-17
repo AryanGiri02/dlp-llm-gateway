@@ -243,6 +243,53 @@ class ContainerPathTest(unittest.TestCase):
         self.assertNotIn("_container_paths", repr(self.policy))
 
 
+class EmptyObjectTest(unittest.TestCase):
+    def setUp(self):
+        self.contract = ToolContract.from_config(
+            {"tools": {"list_departments": {"tool_input": [], "tool_result": ["[]"]}}}
+        )
+        self.policy = FieldPolicy.from_config(
+            {"rules": [_rule("list_departments", "tool_result", "[]", "allow")]}, self.contract
+        )
+
+    def test_empty_contract_direction_makes_root_a_container_only(self):
+        self.assertEqual(frozenset(), self.contract.paths[("list_departments", Direction.TOOL_INPUT)])
+        self.assertEqual(frozenset({("list_departments", Direction.TOOL_INPUT)}), self.policy.empty_objects)
+        self.assertTrue(self.policy.is_container_path("list_departments", Direction.TOOL_INPUT, ()))
+        self.assertFalse(self.policy.is_container_path("list_departments", Direction.TOOL_INPUT, ("x",)))
+        with self.assertRaises(PolicyCoverageError):
+            self.policy.decide("list_departments", Direction.TOOL_INPUT, ("x",))
+
+    def test_rule_on_empty_direction_is_rejected(self):
+        with self.assertRaises(PolicyCoverageError) as caught:
+            FieldPolicy.from_config(
+                {
+                    "rules": [
+                        _rule("list_departments", "tool_result", "[]", "allow"),
+                        _rule("list_departments", "tool_input", "x", "allow"),
+                    ]
+                },
+                self.contract,
+            )
+        self.assertIn("rule has no contract path list_departments/tool_input/x", caught.exception.issues)
+
+    def test_direct_construction_validates_empty_objects(self):
+        rule_key = ("t", Direction.TOOL_RESULT, ("a",))
+        rules = {rule_key: Decision(Action.ALLOW)}
+        for empty, issue in (
+            ([("t", Direction.TOOL_INPUT)], "policy.empty_objects: expected a set"),
+            ({("t", "tool_input")}, "policy.empty_objects: invalid entry"),
+            ({(SECRET, Direction.TOOL_INPUT)}, "policy.empty_objects: invalid entry"),
+            ({("t", Direction.TOOL_RESULT)}, "policy.empty_objects: direction has rules"),
+        ):
+            with self.subTest(empty=empty):
+                with self.assertRaises(PolicyConfigError) as caught:
+                    FieldPolicy(rules=rules, empty_objects=empty)
+                self.assertEqual((issue,), caught.exception.issues)
+                self.assertNotIn(SECRET, str(caught.exception))
+        self.assertEqual(frozenset(), FieldPolicy(rules=rules).empty_objects)
+
+
 class CoverageTest(unittest.TestCase):
     def test_complete_policy_covers_every_contract_path(self):
         policy = _policy()
@@ -385,7 +432,7 @@ class ContractConfigValidationTest(unittest.TestCase):
             "bad_tool": ({"tools": {SECRET: {"tool_result": ["a"]}}}, "contract.tools: invalid tool name"),
             "bad_direction": ({"tools": {"t": {SECRET: ["a"]}}}, "contract.t: unknown direction"),
             "paths_not_list": ({"tools": {"t": {"tool_result": SECRET}}}, "contract.t.tool_result: expected a list of paths"),
-            "empty_paths": ({"tools": {"t": {"tool_result": []}}}, "contract.t.tool_result: expected at least one path"),
+            "no_directions": ({"tools": {"t": {}}}, "contract.t: expected a non-empty object"),
             "bad_path": ({"tools": {"t": {"tool_result": [SECRET]}}}, "contract.t.tool_result[0]: invalid field path"),
             "duplicate_path": ({"tools": {"t": {"tool_result": ["a", "a"]}}}, "contract.t.tool_result[1]: duplicate path"),
             "overlapping_path": ({"tools": {"t": {"tool_result": ["a", "a.b"]}}}, "contract.t.tool_result: a path overlaps a longer path"),

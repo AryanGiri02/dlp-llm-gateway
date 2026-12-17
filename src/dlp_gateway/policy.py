@@ -154,6 +154,8 @@ class ToolContract:
 
     Config shape: {"tools": {"<tool>": {"tool_input": ["path", ...],
     "tool_result": ["path", ...]}}}. Both directions are optional per tool.
+    An empty list declares a direction with no fields: only an empty object
+    is valid there (e.g. a tool that takes no arguments).
 
     Each path names a JSON primitive leaf (string, number, boolean or null),
     never an object or array. A path that overlaps a longer path is rejected
@@ -207,8 +209,6 @@ class ToolContract:
                     if path in parsed:
                         issues.append(f"{where}[{index}]: duplicate path")
                     parsed.add(path)
-                if not parsed:
-                    issues.append(f"{where}: expected at least one path")
                 if any(path[:i] in parsed for path in parsed for i in range(1, len(path))):
                     issues.append(f"{where}: a path overlaps a longer path")
                 paths[(tool, direction)] = frozenset(parsed)
@@ -227,9 +227,12 @@ class FieldPolicy:
 
     Container paths are the strict prefixes of rule paths, precomputed once;
     the root () is a container path for every (tool, direction) with rules.
+    empty_objects lists (tool, direction) pairs whose contract has no fields:
+    their root () is a container path too, so only an empty object passes.
     """
 
     rules: Mapping[tuple[str, Direction, FieldPath], Decision]
+    empty_objects: frozenset[tuple[str, Direction]] = frozenset()
     _container_paths: frozenset[tuple[str, Direction, FieldPath]] = field(
         init=False, repr=False, compare=False
     )
@@ -248,7 +251,20 @@ class FieldPolicy:
                 raise PolicyConfigError(["policy.rules: invalid rule key"])
             if not isinstance(decision, Decision):
                 raise PolicyConfigError(["policy.rules: invalid decision"])
+        if not isinstance(self.empty_objects, (set, frozenset)):
+            raise PolicyConfigError(["policy.empty_objects: expected a set"])
+        for entry in self.empty_objects:
+            if not (
+                isinstance(entry, tuple)
+                and len(entry) == 2
+                and _is_tool_name(entry[0])
+                and isinstance(entry[1], Direction)
+            ):
+                raise PolicyConfigError(["policy.empty_objects: invalid entry"])
+            if any(key[:2] == entry for key in self.rules):
+                raise PolicyConfigError(["policy.empty_objects: direction has rules"])
         object.__setattr__(self, "rules", MappingProxyType(dict(self.rules)))
+        object.__setattr__(self, "empty_objects", frozenset(self.empty_objects))
         object.__setattr__(
             self,
             "_container_paths",
@@ -256,7 +272,8 @@ class FieldPolicy:
                 (tool, direction, path[:end])
                 for tool, direction, path in self.rules
                 for end in range(len(path))
-            ),
+            )
+            | frozenset((tool, direction, ()) for tool, direction in self.empty_objects),
         )
 
     @classmethod
@@ -275,7 +292,8 @@ class FieldPolicy:
         """
         rules = cls._parse_rules(config, categories)
         cls._check_coverage(rules, contract)
-        return cls(rules=MappingProxyType(rules))
+        empty = frozenset(key for key, paths in contract.paths.items() if not paths)
+        return cls(rules=MappingProxyType(rules), empty_objects=empty)
 
     @staticmethod
     def _parse_rules(

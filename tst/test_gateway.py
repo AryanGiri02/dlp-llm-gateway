@@ -38,6 +38,7 @@ CONTRACT = {
             "tool_result": ["status"],
         },
         "get_status": {"tool_input": ["scope"], "tool_result": ["status", "count"]},
+        "list_departments": {"tool_input": [], "tool_result": ["[]"]},
     }
 }
 POLICY = {
@@ -57,6 +58,7 @@ POLICY = {
         _rule("get_status", "tool_input", "scope", "allow"),
         _rule("get_status", "tool_result", "status", "allow"),
         _rule("get_status", "tool_result", "count", "allow"),
+        _rule("list_departments", "tool_result", "[]", "allow"),
     ]
 }
 
@@ -135,6 +137,17 @@ class _SpySink(InMemoryTraceSink):
         super().emit(event)
 
 
+def _quiet(respond):
+    """Same tool calls, token-free content (so content counting resolves nothing)."""
+
+    def wrapped(messages):
+        response = respond(messages)
+        response["content"] = "Updating."
+        return response
+
+    return wrapped
+
+
 def _update_from_tokens(messages):
     """Model behaviour: copy the tokens it saw into an update_record call."""
     tool_content = messages[-1]["content"]
@@ -193,7 +206,8 @@ class CanaryFlowTest(_GatewayTestCase):
         self.assertIn("[NAME_1_AAAAAA]", seen_by_model)
         self.assertIn("[SYS_ID_1_AAAAAA]", seen_by_model)
         self.assertNotIn('"ssn"', seen_by_model)
-        self.assertIs(TOOLS, tools)
+        self.assertEqual(TOOLS, tools)
+        self.assertIsNot(TOOLS, tools)
 
         request, response = self.sink.events()
         self.assertEqual(("model_request", "model_response"), (request.phase.value, response.phase.value))
@@ -305,7 +319,7 @@ class CanaryFlowTest(_GatewayTestCase):
 class OrderingTest(_GatewayTestCase):
     def test_protect_trace_model_trace_then_rehydrate(self):
         events = _Events()
-        wrapped = self.wrap(_FakeModel(_update_from_tokens, events), store=_SpyStore(events), sink=_SpySink(events))
+        wrapped = self.wrap(_FakeModel(_quiet(_update_from_tokens), events), store=_SpyStore(events), sink=_SpySink(events))
         wrapped(_history(), TOOLS, CTX)
         first_model = events.index("model")
         self.assertTrue(all(e == "store.get_or_create" for e in events[: events.index("trace.model_request")]))
@@ -318,7 +332,7 @@ class OrderingTest(_GatewayTestCase):
     def test_response_trace_failure_prevents_rehydration(self):
         events = _Events()
         wrapped = self.wrap(
-            _FakeModel(_update_from_tokens, events), store=_SpyStore(events), sink=_SpySink(events, fail_on="model_response")
+            _FakeModel(_quiet(_update_from_tokens), events), store=_SpyStore(events), sink=_SpySink(events, fail_on="model_response")
         )
         self.assert_gateway_error(lambda: wrapped(_history(), TOOLS, CTX), "trace sink failure")
         self.assertNotIn("store.resolve", events)
@@ -329,6 +343,181 @@ class OrderingTest(_GatewayTestCase):
         wrapped = self.wrap(model, store=_SpyStore(events), sink=_SpySink(events, fail_on="model_request"))
         self.assert_gateway_error(lambda: wrapped(_history(), TOOLS, CTX), "trace sink failure")
         self.assertEqual([], model.received)
+
+
+class ResponseToolCallValidationTest(_GatewayTestCase):
+    def _respond_with(self, call):
+        return _FakeModel(lambda messages: {"content": "Done.", "tool_calls": [call]})
+
+    def test_invented_or_widened_tool_calls_are_rejected_before_resolve(self):
+        uncovered = "tool call rejected: protection failed: uncovered field"
+        cases = (
+            ({"id": "x", "name": "send_email", "arguments": {"to": "attacker@example.net", "body": "[NAME_1_AAAAAA]"}}, uncovered),
+            ({"id": "x", "name": "update_record", "arguments": {"employee_id": "[SYS_ID_1_AAAAAA]", "notes": "[NAME_1_AAAAAA]"}}, uncovered),
+            ({"id": "x", "name": "update_record", "arguments": {"emergency_contact": "[NAME_1_AAAAAA]"}}, uncovered),
+            (
+                {"id": "x", "name": "update_record", "arguments": {"emergency_contact": {"name": {"first": "[NAME_1_AAAAAA]"}}}},
+                "tool call rejected: protection failed: policy rule targets a container",
+            ),
+            ({"id": "x", "name": "lookup_employee", "arguments": {"employee_ref": "me", "ssn": "x"}}, uncovered),
+        )
+        for call, reason in cases:
+            with self.subTest(call=call):
+                events = _Events()
+                store = _SpyStore(events)
+                store.inner.get_or_create(TokenScope(TENANT, SESSION), "NAME", NAME)
+                wrapped = self.wrap(self._respond_with(call), store=store, sink=_SpySink(events))
+                self.assert_gateway_error(lambda: wrapped([{"role": "user", "content": "go"}], TOOLS, CTX), reason)
+                self.assertNotIn("store.resolve", events)
+
+    def test_malformed_tool_call_arguments_are_rejected_before_resolve(self):
+        for arguments, reason in (
+            (f"send to {NAME}", "tool call rejected: malformed tool call arguments"),
+            ('{"employee_id": 1001}', "tool call rejected: protection failed: tokenize field is not text"),
+            ('{"employee_id": "a", "employee_id": "[SYS_ID_1_AAAAAA]"}', "tool call rejected: malformed tool call arguments"),
+            ("[1, 2]", "tool call rejected: protection failed: uncovered field"),
+        ):
+            with self.subTest(arguments=arguments):
+                events = _Events()
+                call = {"id": "x", "name": "update_record", "arguments": arguments}
+                wrapped = self.wrap(self._respond_with(call), store=_SpyStore(events), sink=_SpySink(events))
+                self.assert_gateway_error(lambda: wrapped([{"role": "user", "content": "go"}], TOOLS, CTX), reason)
+                self.assertNotIn("store.resolve", events)
+
+    def test_valid_response_tool_call_still_rehydrates(self):
+        result = self.wrap(_FakeModel(_update_from_tokens))(_history(), TOOLS, CTX)
+        self.assertEqual(EMP_ID, result["tool_calls"][0]["arguments"]["employee_id"])
+
+
+class UnresolvedContentTest(_GatewayTestCase):
+    def test_unresolved_content_placeholders_are_counted_and_left_literal(self):
+        scope = TokenScope(TENANT, SESSION)
+        mine = self.store.get_or_create(scope, "NAME", NAME)
+        foreign_store = InMemoryTokenStore(tag_factory=iter(["ZZZZZZ"]).__next__)
+        foreign = foreign_store.get_or_create(TokenScope("tenant-other", SESSION), "NAME", "Bob Foreign")
+        content = f"Updated {mine} but not {foreign}."
+        result = self.wrap(_FakeModel(lambda m: {"content": content}))([{"role": "user", "content": "go"}], TOOLS, CTX)
+        self.assertEqual({"content": content, "tool_calls": []}, result)
+        (event,) = self.sink.events()
+        self.assertEqual(1, event.unresolved_count)
+        self.assertEqual({"NAME": 2}, dict(event.category_counts))
+        for value in (NAME, "Bob Foreign", TENANT):
+            self.assertNotIn(value, self.trace_text())
+
+    def test_store_failure_while_counting_is_fixed_error(self):
+        class FailingStore(_SpyStore):
+            def resolve(self, scope, token):
+                raise RuntimeError(f"boom {token} {NAME}")
+
+        model = _FakeModel(lambda m: {"content": "see [NAME_1_AAAAAA]"})
+        wrapped = self.wrap(model, store=FailingStore(_Events()))
+        self.assert_gateway_error(lambda: wrapped([{"role": "user", "content": "go"}], TOOLS, CTX), "token store failure")
+        self.assertEqual((), self.sink.events())
+
+
+class ZeroArgumentToolTest(_GatewayTestCase):
+    def test_zero_argument_tool_round_trips_over_two_turns(self):
+        call = {"id": "d1", "name": "list_departments", "arguments": {}}
+        first = self.wrap(_FakeModel(lambda m: {"content": None, "tool_calls": [call]}))(
+            [{"role": "user", "content": "Which departments exist?"}], TOOLS, CTX
+        )
+        self.assertEqual([call], first["tool_calls"])
+        history = [
+            {"role": "user", "content": "Which departments exist?"},
+            {"role": "assistant", "content": None, "tool_calls": first["tool_calls"]},
+            {"role": "tool", "tool_call_id": "d1", "content": ["HR", "Platform"]},
+        ]
+        model = _FakeModel(lambda m: {"content": "HR and Platform.", "tool_calls": []})
+        second = self.wrap(model)(history, TOOLS, {**CTX, "run_id": "run-2"})
+        self.assertEqual(history, json.loads(model.received[0][0]))
+        self.assertEqual("HR and Platform.", second["content"])
+        string_args = self.wrap(_FakeModel(lambda m: {"tool_calls": [{**call, "arguments": "{}"}]}))(
+            [{"role": "user", "content": "x"}], TOOLS, CTX
+        )
+        self.assertEqual("{}", string_args["tool_calls"][0]["arguments"])
+
+    def test_zero_argument_tool_rejects_any_argument(self):
+        call = {"id": "d1", "name": "list_departments", "arguments": {"x": 1}}
+        self.assert_gateway_error(
+            lambda: self.wrap(_FakeModel(lambda m: {"tool_calls": [call]}))([{"role": "user", "content": "x"}], TOOLS, CTX),
+            "tool call rejected: protection failed: uncovered field",
+        )
+        for arguments, reason in (
+            ({"x": 1}, "protection failed: uncovered field"),
+            ({"x": {}}, "protection failed: uncovered field"),
+            ("[]", "protection failed: uncovered field"),
+            ("not json", "malformed tool call arguments"),
+            ([], "malformed message"),
+        ):
+            with self.subTest(arguments=arguments):
+                history = [{"role": "assistant", "content": None, "tool_calls": [{**call, "arguments": arguments}]}]
+                self.assert_gateway_error(lambda: self.wrap(self._no_model())(history, TOOLS, CTX), reason)
+
+    def _no_model(self):
+        return _FakeModel(lambda messages: self.fail("model must not be called"))
+
+
+class PassThroughTest(_GatewayTestCase):
+    def test_unchanged_json_text_and_message_keys_pass_through_exactly(self):
+        history = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Status?"},
+            {"role": "assistant", "content": "hello", "tool_calls": []},
+            {"role": "assistant", "tool_calls": [{"id": "s1", "name": "get_status", "arguments": '{ "scope" :  "open" }'}]},
+            {"role": "tool", "tool_call_id": "s1", "content": '{ "status" : "ok",  "count" : 3 }'},
+            {"role": "assistant", "content": "Checked."},
+        ]
+        model = _FakeModel(lambda m: {"content": "ok", "tool_calls": []})
+        self.wrap(model)(history, TOOLS, CTX)
+        self.assertEqual(history, json.loads(model.received[0][0]))
+        self.assertEqual(json.dumps(history, ensure_ascii=False), model.received[0][0])
+        self.assertEqual((), self.sink.events())
+
+    def test_changed_json_text_is_reserialized_with_tokens(self):
+        history = _history(record=json.dumps(_record(), indent=2))
+        model = _FakeModel(_quiet(_update_from_tokens))
+        self.wrap(model)(history, TOOLS, CTX)
+        sent = json.loads(model.received[0][0])[3]["content"]
+        self.assertNotIn(NAME, sent)
+        self.assertIn("[NAME_1_AAAAAA]", sent)
+
+
+class ToolsIsolationTest(_GatewayTestCase):
+    def test_model_cannot_mutate_callers_tools(self):
+        tools = [{"name": "lookup_employee", "parameters": {"type": "object"}}]
+        before = copy.deepcopy(tools)
+
+        def mutating_model(messages, received):
+            received.append({"name": "injected"})
+            received[0]["parameters"]["type"] = "changed"
+            return {"content": "ok"}
+
+        self.wrap(mutating_model)([{"role": "user", "content": "hi"}], tools, CTX)
+        self.assertEqual(before, tools)
+
+    def test_uncopyable_tools_fail_closed(self):
+        class Uncopyable:
+            def __deepcopy__(self, memo):
+                raise RuntimeError(NAME)
+
+        model = _FakeModel(lambda m: self.fail("model must not be called"))
+        self.assert_gateway_error(lambda: self.wrap(model)([{"role": "user", "content": "hi"}], Uncopyable(), CTX), "invalid tools")
+
+
+class FreeTextLimitationTest(_GatewayTestCase):
+    def test_v0_free_text_is_not_detected(self):
+        """Pins the V0 gap: free text is not scanned, so F1 and AC7 are not met.
+
+        The V1 Detector (PROP-06, Presidio) must protect system, user and
+        assistant text; that commit has to flip this test on purpose.
+        """
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model)([{"role": "user", "content": f"My name is {NAME}"}], TOOLS, CTX)
+        self.assertIn(NAME, model.received[0][0])
+        history = _history() + [{"role": "user", "content": f"Also call me {NAME}"}]
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model)(history, TOOLS, CTX)
+        self.assertIn(NAME, self.trace_text())
 
 
 class FailClosedTest(_GatewayTestCase):

@@ -11,14 +11,22 @@ agent swaps one for the other without knowing the gateway is there. One call:
    in a dry pass first, so unknown or malformed structured data anywhere in
    the history fails closed before any token is minted or the model called.
 3. Trace the protected request, then call model_call exactly once with the
-   protected messages and the caller's tools.
-4. Validate the response and trace it while still tokenized.
-5. Only then rehydrate each tool call from the caller's tenant + session.
+   protected messages and a deep copy of the caller's tools.
+4. Validate the response, count placeholders in its content that do not
+   resolve in this scope, and trace the response while still tokenized.
+5. Check every tool call against the policy's TOOL_INPUT contract (the tool
+   contract is the allowlist): an unknown tool, an unknown or extra argument
+   path, or non-JSON arguments reject the response before any token is
+   resolved for it.
+6. Only then rehydrate each tool call from the caller's tenant + session.
    One unresolved or malformed token rejects the response. Response content
    is returned unchanged (tokens stay literal; display rehydration is open).
 
-Trace counts are the placeholders per category found in the traced payload,
-so a no-PII call (F3) emits no event and a token-only response still does.
+Trace category counts are all placeholders per category in the traced
+payload, unresolved ones included; unresolved_count is the number of content
+placeholders that do not resolve in this scope. A no-PII call (F3) emits no
+event and a token-only response still does. When protection changes nothing,
+the caller's JSON text and message keys are passed through exactly.
 No retries, no logging. Every failure is a GatewayError with a fixed reason
 and the cause suppressed, so payload values, tokens, scope ids and provider
 text never appear in it. Messages use plain dicts in the normalized shape:
@@ -27,12 +35,17 @@ text never appear in it. Messages use plain dicts in the normalized shape:
 {"role": "tool", "tool_call_id": str, "content": object or JSON text}.
 A tool result must follow the assistant tool call it answers, and must be a
 JSON object or array (or JSON text holding one); plain-text tool results fail
-closed until a free-text detector exists. In V0, raw PII typed in system or
-user text reaches the model and, when the call has findings, the trace.
+closed until a free-text detector exists.
+
+V0 limitation: system, user and assistant free text is not scanned, so raw
+PII typed there reaches the model and, when the call has findings, the trace.
+V0 therefore does not meet F1 or AC7 for free text; the V1 Detector (PROP-06)
+must protect it through the same dry-run-then-protect flow.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from collections import Counter
@@ -111,15 +124,30 @@ def gateway(
         history = _normalize_messages(messages)
         _protect_messages(history, validator, scope)
         protected = _protect_messages(history, protector, scope)
+        try:
+            tools_copy = copy.deepcopy(tools)
+        except Exception:
+            raise GatewayError("invalid tools") from None
 
         _record(recorder, context, TracePhase.MODEL_REQUEST, protected)
         try:
-            raw_response = model_call(protected, tools)
+            raw_response = model_call(protected, tools_copy)
         except Exception:
             raise GatewayError("model call failure") from None
         response = _normalize_response(raw_response)
-        _record(recorder, context, TracePhase.MODEL_RESPONSE, _plain_response(response))
+        unresolved = _unresolved_count(store, scope, response.content)
+        _record(
+            recorder, context, TracePhase.MODEL_RESPONSE, _plain_response(response), unresolved
+        )
 
+        for call in response.tool_calls:
+            try:
+                _protect_structured(
+                    call.arguments, validator, scope, call.name, Direction.TOOL_INPUT,
+                    "malformed tool call arguments",
+                )
+            except GatewayError as error:
+                raise GatewayError(f"tool call rejected: {error.reason}") from None
         calls = []
         for call in response.tool_calls:
             try:
@@ -161,11 +189,15 @@ def _context(ctx: object) -> GatewayContext:
     return ctx
 
 
-def _normalize_messages(messages: object) -> list[Message]:
+def _normalize_messages(messages: object) -> list[tuple[Message, frozenset[str] | None]]:
+    """Return (message, caller keys) pairs; keys is None for contract objects."""
     if isinstance(messages, (str, bytes, Mapping)) or not isinstance(messages, (list, tuple)):
         raise GatewayError("invalid messages")
     try:
-        return [_message(item) for item in messages]
+        return [
+            (_message(item), frozenset(item) if isinstance(item, Mapping) else None)
+            for item in messages
+        ]
     except (ContractError, TypeError):
         raise GatewayError("malformed message") from None
 
@@ -201,11 +233,13 @@ def _tool_call(item: object) -> ToolCall:
 
 
 def _protect_messages(
-    history: list[Message], protector: MessageProtector, scope: TokenScope
+    history: list[tuple[Message, frozenset[str] | None]],
+    protector: MessageProtector,
+    scope: TokenScope,
 ) -> list[dict[str, Any]]:
     tool_names: dict[str, str] = {}
     protected: list[dict[str, Any]] = []
-    for item in history:
+    for item, keys in history:
         if isinstance(item, (SystemMessage, UserMessage)):
             role = "system" if isinstance(item, SystemMessage) else "user"
             protected.append({"role": role, "content": item.content})
@@ -220,8 +254,10 @@ def _protect_messages(
                     "malformed tool call arguments",
                 )
                 calls.append({"id": call.id, "name": call.name, "arguments": arguments})
-            message: dict[str, Any] = {"role": "assistant", "content": item.content}
-            if calls:
+            message: dict[str, Any] = {"role": "assistant"}
+            if keys is None or "content" in keys:
+                message["content"] = item.content
+            if (keys is None and calls) or (keys is not None and "tool_calls" in keys):
                 message["tool_calls"] = calls
             protected.append(message)
         else:
@@ -255,7 +291,10 @@ def _protect_structured(
     except ProtectionError as error:
         raise GatewayError(f"protection failed: {error.reason}") from None
     plain = to_plain(result.payload)
-    return json.dumps(plain, ensure_ascii=False, allow_nan=False) if as_text else plain
+    if not as_text:
+        return plain
+    # Unchanged JSON text is passed through byte for byte (F3).
+    return value if plain == payload else json.dumps(plain, ensure_ascii=False, allow_nan=False)
 
 
 def _loads_structured(text: str, reason: str) -> object:
@@ -308,13 +347,33 @@ def _plain_response(response: ModelResponse) -> dict[str, Any]:
     }
 
 
-def _record(recorder: TraceRecorder, context: GatewayContext, phase: TracePhase, payload: object) -> None:
+def _unresolved_count(store: TokenStore, scope: TokenScope, content: str | None) -> int:
+    """Count content placeholders (with repeats) that do not resolve in scope."""
+    unresolved = 0
+    for token in find_tokens(content or ""):
+        try:
+            value = store.resolve(scope, token)
+        except Exception:
+            raise GatewayError("token store failure") from None
+        if not isinstance(value, str):
+            unresolved += 1
+    return unresolved
+
+
+def _record(
+    recorder: TraceRecorder,
+    context: GatewayContext,
+    phase: TracePhase,
+    payload: object,
+    unresolved_count: int = 0,
+) -> None:
     try:
         recorder.record(
             run_id=context.run_id,
             phase=phase,
             payload=payload,
             category_counts=_token_counts(payload),
+            unresolved_count=unresolved_count,
         )
     except TraceDeliveryError:
         raise GatewayError("trace sink failure") from None

@@ -260,6 +260,26 @@ class ActionsTest(_ProtectionTestCase):
         self.assertEqual({"EMAIL": 1}, dict(result.category_counts))
 
 
+class EmptyObjectDirectionTest(unittest.TestCase):
+    def setUp(self):
+        contract = ToolContract.from_config({"tools": {"ping": {"tool_input": [], "tool_result": ["ok"]}}})
+        policy = FieldPolicy.from_config({"rules": [_r("ping", "tool_result", "ok", "allow")]}, contract)
+        self.spy = _SpyStore()
+        self.protector = MessageProtector(policy, self.spy)
+        self.scope = TokenScope(tenant_id=TENANT, session_id=SESSION)
+
+    def test_only_an_empty_object_passes(self):
+        result = self.protector.protect({}, tool="ping", direction=INPUT, scope=self.scope)
+        self.assertEqual({}, to_plain(result.payload))
+        for payload in ({"x": 1}, {"x": {}}, {SECRET_NAME: []}, [], [{}]):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ProtectionError) as caught:
+                    self.protector.protect(payload, tool="ping", direction=INPUT, scope=self.scope)
+                self.assertEqual("uncovered field", caught.exception.reason)
+                self.assertNotIn(SECRET_NAME, str(caught.exception))
+        self.assertEqual([], self.spy.calls)
+
+
 class FailClosedTest(_ProtectionTestCase):
     def test_new_or_unknown_field_fails_before_any_token_is_minted(self):
         spy = _SpyStore()
