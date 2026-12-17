@@ -190,6 +190,26 @@ class TagTest(unittest.TestCase):
         token = store.get_or_create(TokenScope(tenant_id="ACME42", session_id="S"), "NAME", "Alice")
         self.assertEqual("[NAME_1_QQQQQQ]", token)
 
+    def test_tag_never_contains_scope_ids_in_any_case(self):
+        cases = (
+            ("acme42", "S", "ACME42"),
+            ("AcMe42", "S", "ACME42"),
+            ("tenant", "k7p4d2", "K7P4D2"),
+            ("tenant", "Ab3", "XAB3YZ"),
+        )
+        for tenant, session, leaking_tag in cases:
+            with self.subTest(tenant=tenant, session=session):
+                store = InMemoryTokenStore(tag_factory=_tags(leaking_tag, "QQQQQQ"))
+                token = store.get_or_create(TokenScope(tenant_id=tenant, session_id=session), "NAME", "Alice")
+                self.assertEqual("[NAME_1_QQQQQQ]", token)
+
+    def test_always_leaking_tag_raises_safe_error(self):
+        store = InMemoryTokenStore(tag_factory=lambda: "ACME42")
+        with self.assertRaises(TokenStoreError) as caught:
+            store.get_or_create(TokenScope(tenant_id="acme42", session_id="S"), "NAME", "Alice")
+        for private in ("acme42", "ACME42", "Alice"):
+            self.assertNotIn(private, str(caught.exception))
+
     def test_default_tags_are_random_and_hide_ids(self):
         store = InMemoryTokenStore()
         tokens = [

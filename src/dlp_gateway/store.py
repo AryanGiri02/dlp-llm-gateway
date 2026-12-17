@@ -106,7 +106,7 @@ class InMemoryTokenStore:
     tag_factory returns a candidate scope tag of TAG_LENGTH characters from
     A-Z and 0-9. It is injectable for deterministic tests; the default uses
     the secrets module. A candidate is rejected if malformed, already used by
-    this store, or containing the scope's tenant or session id.
+    this store, or containing the scope's tenant or session id in any case.
     shortcut: used tags are kept for the store's lifetime so a deleted scope's
     tokens never resolve again; bound this set if stores become long-lived.
     """
@@ -159,8 +159,9 @@ class InMemoryTokenStore:
                 isinstance(tag, str)
                 and _TAG_PATTERN.fullmatch(tag)
                 and tag not in self._used_tags
-                and scope.tenant_id not in tag
-                and scope.session_id not in tag
+                # Tags are upper-case, so compare ids case-insensitively.
+                and scope.tenant_id.upper() not in tag
+                and scope.session_id.upper() not in tag
             ):
                 self._used_tags.add(tag)
                 return tag
