@@ -22,7 +22,7 @@ adds adapters or features without changing earlier behaviour.
 - Interactive CLI demo: `python -m dlp_gateway.demo`.
 - `pyproject.toml` with pinned optional dependencies, and this documentation.
 
-## V2: optional extensions (this version)
+## V2 and V2.1: optional extensions (this version)
 
 Built behind the existing Protocols; the default path is unchanged and offline:
 
@@ -32,7 +32,10 @@ Built behind the existing Protocols; the default path is unchanged and offline:
 
 Deferred, not built:
 
-- A real-server and two-process proof for the Redis store.
+- The rest of the real-server proof for the Redis store: the live latency
+  probe and the final sweep. One opt-in live run is recorded (64/64 passed,
+  see README).
+- A two-process proof for the Redis store.
 - An atomic Redis delete (a deletion marker checked by a Lua script or a
   `WATCH` transaction), so a write racing `delete_scope` cannot keep raw values
   when `idle_ttl_ms` is off.

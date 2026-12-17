@@ -107,9 +107,20 @@ problem.
   happens at process exit. The in-memory store has no inactivity expiry and
   keeps used scope tags for its lifetime; the optional Redis store can expire
   idle scopes (`idle_ttl_ms`).
-- **The Redis evidence is fake-only.** Its contract, race and expiry tests run
-  against an in-process fake; no real server or multi-process proof has been
-  run.
+- **Most Redis evidence comes from a fake.** Its contract, race and expiry
+  tests run against an in-process fake. The opt-in live check described below
+  has been run once, at commit `9627b69`, against a free Upstash database over
+  TLS: its 64 tests passed, including the TLS settings, wrong-password secrecy,
+  races between separate instances in one process and idle expiry (README,
+  "Recorded live run"). No multi-process or other-provider run has been done,
+  and live latency was not measured.
+- **Redis can refuse a write during a delete-and-recreate race.** If another
+  instance deletes a session and then writes anything into it again (any value)
+  between a `get_or_create` call's first read and its token check, that call
+  fails closed with `token store integrity check failed`. No token is re-bound
+  and no value leaks; the caller can retry. This was reproduced with a scripted
+  interleaving on the fake outside the test suite; the suite's boundary test
+  accepts this error. Changing the adapter is a separate decision.
 - **Redis retention.** The tag set and per-tag counters are kept forever (an
   estimated 100-200 bytes per session), and every instance sharing a server must
   use the same `idle_ttl_ms`.
@@ -143,6 +154,42 @@ problem.
   conversation with no PII.
 - **The agent is a stand-in** for the fake agent the problem statement says is
   provided; its tools, schemas and repository are synthetic.
+
+## Live Redis check
+
+The opt-in live check (README, "Optional: live Redis check") is test tooling,
+not a deployment pattern. It talks to a hosted test database over the public
+internet, so it may hold only synthetic data; real values belong on a server
+reachable only from the gateway hosts.
+
+- **Off by default.** Discovery never collects the live modules as tests or
+  imports `tst/live_redis_store.py`, and every live test skips unless
+  `DLP_REDIS_LIVE=1`. Once opted in, a misconfiguration
+  (an unclear flag value, no URL, a URL that is not `rediss://`, or no `redis`
+  package) errors with fixed text instead of skipping.
+- **TLS only.** The URL must be `rediss://`. Stores are built only through
+  `from_url`, which keeps redis-py's certificate and host name checks and
+  refuses URLs that turn them off. A test checks this before the first command.
+- **Secrets from the environment only.** The URL is read from
+  `DLP_REDIS_LIVE_URL` at call time and handed only to redis-py. It is never
+  written to a file, printed or logged; harness errors use fixed text raised
+  from `None`; during a live run the `redis` logger is held at ERROR, so
+  redis-py's warning for a server without `HELLO` cannot print the host and
+  port. A wrong-password test checks
+  that no host or password (encoded or decoded) reaches the error, its traceback
+  or redis-py's logs at the INFO level `from_url` enforces, and
+  its assertions use fixed messages so a failure cannot print them either.
+  There is no `.env` file. Only the account owner creates the database and
+  handles the URL, in their own terminal.
+- **Synthetic data, own prefixes.** Tests write only synthetic values, each
+  store under a unique `dlpv21-<UTC stamp>-<8 hex>` prefix in a database used
+  for nothing else. Deleted keys may persist for an unknown time in the
+  provider's storage or backups, which is why real data is not allowed.
+- **Expiry and cleanup.** Cleanup gives every key under one run prefix a
+  15-minute backstop expiry before deleting it, fails if any key is left, and
+  never touches another prefix. A killed run can leave keys without the
+  backstop; `python -m tst.live_redis sweep` lists them, and `--delete` removes
+  only run prefixes at least 60 minutes old, so a run in progress is kept.
 
 ## Design choices
 

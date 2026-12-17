@@ -1,8 +1,9 @@
 """In-process fake of the redis-py commands RedisTokenStore uses.
 
-Only hget, hsetnx, hincrby, hgetall, hdel, delete, sadd, pttl (tests only) and
-pipeline exist; any other attribute raises AttributeError, so the adapter
-cannot start relying on a command the fake does not model. Behaviour follows
+Only hget, hsetnx, hincrby, hgetall, hdel, delete, sadd, pipeline and, for
+tests and the live-check harness only, pttl, pexpire and scan_iter exist;
+any other attribute raises AttributeError, so the adapter cannot start
+relying on a command the fake does not model. Behaviour follows
 redis-py 8.2.1 with the default decode_responses=False:
 * arguments are encoded like redis.Encoder.encode (bytes kept; str as UTF-8;
   int/float via repr; bool and other types raise DataError),
@@ -36,6 +37,7 @@ Test hooks:
   twice, as redis-py's retry would re-send it, second reply returned).
 """
 
+import fnmatch
 import threading
 
 
@@ -188,6 +190,17 @@ class FakeRedis:
     def pttl(self, name):
         return self._run("pttl", name)
 
+    def pexpire(self, name, time, nx=False, xx=False, gt=False, lt=False):
+        if nx or xx or gt or lt:
+            raise DataError("fake: PEXPIRE flags are not modelled")
+        return self._run("pexpire", name, time)
+
+    def scan_iter(self, match=None, count=None, _type=None, **kwargs):
+        """All matching keys at call time (glob via fnmatch), like a full SCAN."""
+        if _type is not None or kwargs:
+            raise DataError("fake: SCAN TYPE and other options are not modelled")
+        yield from self._run("scan", b"*" if match is None else match)
+
     def pipeline(self, transaction=True, shard_hint=None):
         if transaction is not True:
             raise ValueError("fake: only transaction=True pipelines are modelled")
@@ -255,6 +268,11 @@ class FakeRedis:
         else:
             self.server.deadlines[name] = self.server.clock() + ms
         return True
+
+    def _scan(self, pattern):
+        glob = pattern.decode("latin-1")
+        keys = sorted(key for key in self.server.data if fnmatch.fnmatchcase(key.decode("latin-1"), glob))
+        return [self._decode(key) for key in keys]
 
     def _pttl(self, name):
         if name not in self.server.data:
