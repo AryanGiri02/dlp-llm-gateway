@@ -9,11 +9,14 @@ import fnmatch
 import importlib.util
 import inspect
 import io
+import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
+import traceback
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta, timezone
@@ -510,8 +513,8 @@ class QuietRedisLogsTest(unittest.TestCase):
         self.assertEqual([], records)
 
 
-class CapturedLogsTest(unittest.TestCase):
-    """live_redis.captured_logs (T4's leak capture) sees redis-py below ERROR, then restores the floor."""
+class LogFloorCase:
+    """Mixin: the live module's ERROR floor, root at WARNING, every other root handler detached."""
 
     def setUp(self):
         root, redis_logger = logging.getLogger(), logging.getLogger("redis")
@@ -533,15 +536,21 @@ class CapturedLogsTest(unittest.TestCase):
         self.assertEqual(logging.WARNING, logging.getLogger().level)
         self.assertEqual(self.handlers, logging.getLogger().handlers)
 
-    def test_redis_debug_info_and_warning_records_are_captured_for_the_leak_check(self):
+
+class CapturedLogsTest(LogFloorCase, unittest.TestCase):
+    """live_redis.captured_logs (T4's leak capture) sees redis-py at INFO, never DEBUG, then restores the floor."""
+
+    def test_redis_info_and_warning_records_are_captured_and_debug_is_not(self):
         connection = logging.getLogger("redis.connection")
+        other = logging.getLogger("dlpv21.other")
         with live_redis.captured_logs() as records:
-            self.assertEqual(logging.DEBUG, logging.getLogger("redis").level)
+            self.assertEqual(logging.INFO, logging.getLogger("redis").level)
             connection.debug("debug %s", FAKE_HOST)
             connection.info("info %s", FAKE_PASSWORD)
             connection.warning("Server/proxy at %s does not support HELLO", FAKE_HOST + ":6380")
+            other.debug("other debug")
         self.assertEqual(
-            ["debug " + FAKE_HOST, "info " + FAKE_PASSWORD, "Server/proxy at " + FAKE_HOST + ":6380 does not support HELLO"],
+            ["info " + FAKE_PASSWORD, "Server/proxy at " + FAKE_HOST + ":6380 does not support HELLO", "other debug"],
             records,
         )
         self.assert_restored()
@@ -554,13 +563,185 @@ class CapturedLogsTest(unittest.TestCase):
                 raise TokenStoreError("token store unavailable")
         self.assert_restored()
 
+    def test_a_previous_debug_level_is_restored_but_not_used(self):
+        redis_logger = logging.getLogger("redis")
+        redis_logger.setLevel(logging.DEBUG)
+        with live_redis.captured_logs() as records:
+            self.assertEqual(logging.INFO, redis_logger.level)
+            logging.getLogger("redis.connection").debug("debug %s", FAKE_HOST)
+        self.assertEqual([], records)
+        self.assertEqual(logging.DEBUG, redis_logger.level)
+
     @unittest.skipUnless(importlib.util.find_spec("redis"), "redis-py not installed")
-    def test_capture_entered_after_from_url_keeps_debug(self):
+    def test_capture_entered_after_from_url_uses_the_info_floor(self):
         store = RedisTokenStore.from_url(FAKE_URL, key_prefix="dlpgw")  # raises the redis logger to INFO at most
         self.addCleanup(store._client.close)
         with live_redis.captured_logs():
-            self.assertEqual(logging.DEBUG, logging.getLogger("redis").level)
+            self.assertEqual(logging.INFO, logging.getLogger("redis").level)
         self.assert_restored()
+
+
+WRONG_PASSWORD_ENCODED = FAKE_PASSWORD + "%40x"  # percent-encoded in the URL
+WRONG_PASSWORD_DECODED = FAKE_PASSWORD + "@x"  # what redis-py sends in AUTH
+WRONG_URL = "rediss://default:" + WRONG_PASSWORD_ENCODED + "@" + FAKE_HOST + ":6380"
+WRONG_PRIVATE = (
+    FAKE_HOST,
+    FAKE_HOST + ":6380",
+    WRONG_PASSWORD_ENCODED,
+    WRONG_PASSWORD_DECODED,
+    WRONG_URL,
+    "zz-person-0@example.test",
+)
+WRONGPASS_REPLY = b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+
+
+def wrongpass_server(served):
+    """A stand-in for redis-py's Connection._connect: a socketpair whose far end refuses every command.
+
+    Only _connect is replaced; redis-py's real AUTH/HELLO handshake, reply
+    parsing, retry and logging run unchanged, and no name lookup or network
+    connect is made.
+    """
+
+    def connect(self):
+        near, far = socket.socketpair()
+
+        def serve():
+            try:
+                with far:
+                    while far.recv(65536):
+                        served.append(1)
+                        far.sendall(WRONGPASS_REPLY)
+            except OSError:
+                pass
+
+        threading.Thread(target=serve, name="dlpv21-wrongpass", daemon=True).start()
+        return near
+
+    return connect
+
+
+T4_CHILD = """
+import json, socket, sys, unittest
+lookups, served = [], []
+def refuse(*args, **kwargs):
+    lookups.append(1)
+    raise OSError("refused by test")
+for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "create_connection"):
+    setattr(socket, name, refuse)
+socket.socket.connect = refuse
+socket.socket.connect_ex = refuse
+import logging
+import redis.connection
+from tst.test_live_redis_harness import wrongpass_server
+redis.connection.Connection._connect = wrongpass_server(served)
+redis.connection.SSLConnection._connect = wrongpass_server(served)
+import tst.live_redis_store as live
+
+class NoKeys:
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: []
+
+live._RUN["redis_log_level"] = live.live_redis.quiet_redis_logs()
+live._RUN["inspector"] = NoKeys()
+test = live.LiveTransportTest("test_t4_wrong_password_fails_closed_and_exposes_nothing")
+result = unittest.TestResult()
+test.run(result)
+print(json.dumps({
+    "ok": result.wasSuccessful(), "ran": result.testsRun, "skipped": len(result.skipped),
+    "problems": [str(error).strip().splitlines()[-1] for _, error in result.failures + result.errors],
+    "redis_level": logging.getLogger("redis").level, "lookups": len(lookups), "served": len(served),
+}))
+"""
+
+
+@unittest.skipUnless(importlib.util.find_spec("redis"), "redis-py not installed")
+class WrongPasswordServerTest(LogFloorCase, unittest.TestCase):
+    """T4's path on real redis-py against a simulated server that answers WRONGPASS (no network)."""
+
+    def setUp(self):
+        super().setUp()
+        from redis.connection import Connection, SSLConnection
+
+        self.served, self.lookups = [], []
+
+        def refuse(*args, **kwargs):
+            self.lookups.append(1)
+            raise OSError("refused by test")
+
+        for target in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex", "socket.create_connection"):
+            patcher = mock.patch(target, refuse)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for cls in (Connection, SSLConnection):
+            patcher = mock.patch.object(cls, "_connect", wrongpass_server(self.served))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def wrong_store(self):
+        store = RedisTokenStore.from_url(WRONG_URL, key_prefix="dlpgw")  # holds the redis logger at INFO or stricter
+        self.addCleanup(store._client.close)
+        return store
+
+    def fail_closed(self, store):
+        with self.assertRaises(TokenStoreError) as caught:
+            store.get_or_create(scope(), "EMAIL", "zz-person-0@example.test")
+        error = caught.exception
+        self.assertEqual("token store unavailable", str(error))
+        self.assertIsNone(error.__cause__)
+        self.assertGreater(len(self.served), 0, "the simulated server was never reached")
+        return error
+
+    def assert_absent(self, text):
+        for index, value in enumerate(WRONG_PRIVATE):
+            # Fixed message: never let a failure print the secret itself.
+            self.assertFalse(value in text, f"private value #{index} leaked")
+
+    def test_t4_capture_sees_no_host_password_or_value(self):
+        # T4's order: build the store first, then capture only the failing call.
+        store = self.wrong_store()
+        with live_redis.captured_logs() as records:
+            self.assertEqual(logging.INFO, logging.getLogger("redis").level)
+            error = self.fail_closed(store)
+        text = "\n".join([str(error), repr(error), repr(store), *traceback.format_exception(error), *records])
+        self.assert_absent(text)
+        self.assertEqual([], self.lookups)
+        self.assert_restored()
+
+    def test_the_same_failure_at_debug_names_the_host(self):
+        # Control: proves the simulated failure reaches the record T4 must not capture.
+        records = []
+        handler = logging.Handler(logging.DEBUG)
+        handler.emit = lambda record: records.append(record.getMessage())
+        root, redis_logger = logging.getLogger(), logging.getLogger("redis")
+        store = self.wrong_store()
+        root.addHandler(handler)
+        redis_logger.setLevel(logging.DEBUG)
+        try:
+            self.fail_closed(store)
+        finally:
+            root.removeHandler(handler)
+            redis_logger.setLevel(logging.ERROR)
+        self.assertTrue(any(FAKE_HOST in record for record in records), "no DEBUG record named the host")
+        self.assertFalse(any(WRONG_PASSWORD_DECODED in record for record in records), "a DEBUG record named the password")
+        self.assert_restored()
+
+    def test_the_real_t4_method_passes_and_restores_the_error_floor(self):
+        environ = {k: v for k, v in os.environ.items() if k not in (FLAG_VAR, URL_VAR)}
+        environ.update({FLAG_VAR: "1", URL_VAR: FAKE_URL, "PYTHONPATH": os.pathsep.join([str(REPO / "src"), str(REPO)])})
+        result = subprocess.run(
+            [sys.executable, "-c", T4_CHILD], cwd=REPO, env=environ, capture_output=True, text=True, timeout=60, check=False
+        )
+        output = result.stdout + result.stderr
+        for index, value in enumerate((FAKE_HOST, FAKE_PASSWORD, "zz-person-")):
+            self.assertFalse(value in output, f"child output leaked private value #{index}")
+        self.assertEqual(0, result.returncode, "the T4 child process failed")
+        report = json.loads(result.stdout)
+        self.assertEqual(
+            {"ok": True, "ran": 1, "skipped": 0, "problems": [], "redis_level": logging.ERROR, "lookups": 0},
+            {k: v for k, v in report.items() if k != "served"},
+        )
+        self.assertGreater(report["served"], 0)
 
 
 class PacedRaceTest(unittest.TestCase):

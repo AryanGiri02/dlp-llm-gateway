@@ -268,8 +268,8 @@ class LiveTransportTest(LiveStoreCase, unittest.TestCase):
         # Keep host and port exactly as given, so IPv6 brackets survive.
         bad_url = urlunsplit((parts.scheme, f"{user}:{wrong}@{hostport}", parts.path, parts.query, parts.fragment))
         store = RedisTokenStore.from_url(bad_url, key_prefix=self.new_prefix())
-        # The module holds the redis logger at ERROR; capture its DEBUG to WARNING
-        # records for this call only, then return to that floor.
+        # The module holds the redis logger at ERROR; capture its INFO to WARNING
+        # records (the production floor) for this call only, then return to it.
         with live_redis.captured_logs() as records:
             with self.assertRaises(TokenStoreError) as caught:
                 store.get_or_create(live_scope(), "EMAIL", person(1))

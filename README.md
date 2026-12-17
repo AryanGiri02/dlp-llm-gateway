@@ -240,9 +240,10 @@ What it runs:
   `idle_ttl_ms=60000` (52 tests), each store built through `from_url`.
 - Live-only cases: TLS settings before the first command; `redis://` and
   certificate-check-off URLs refused before any socket; a wrong password
-  failing closed with no host or password in the error, traceback or DEBUG
-  logs; races between separate instances; idle expiry with a 2-second TTL; the
-  permanent counter and tag keys; and prefix-scoped cleanup.
+  failing closed with no host or password in the error, traceback or logs
+  at the production INFO level; races between separate instances; idle expiry
+  with a 2-second TTL; the permanent counter and tag keys; and prefix-scoped
+  cleanup.
 - A latency probe (`python -m tst.live_redis_latency`) that prints p50, p95,
   p99, max and mean per operation, and measured round trips next to the count
   expected from the code (a `get_or_create` hit is 2 round trips).

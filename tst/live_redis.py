@@ -111,12 +111,14 @@ def quiet_redis_logs() -> int:
 
 @contextlib.contextmanager
 def captured_logs() -> Iterator[list[str]]:
-    """Capture every log message, redis-py's DEBUG to WARNING included, for a leak check.
+    """Capture log messages for a leak check, redis-py's at the production INFO floor.
 
-    Lowers the "redis" logger and the root logger to DEBUG and adds one
-    capturing handler; on exit removes the handler and restores both levels,
-    so a live run returns to quiet_redis_logs()'s ERROR floor. Enter it after
-    RedisTokenStore.from_url, which raises the "redis" logger to INFO.
+    Sets the "redis" logger to INFO, the level RedisTokenStore.from_url holds
+    it at, so the check sees exactly what production can emit. DEBUG stays
+    off: redis-py's DEBUG failure records name the host by design. The root
+    logger goes to DEBUG and one capturing handler is added; on exit the
+    handler is removed and both levels are restored, so a live run returns to
+    quiet_redis_logs()'s ERROR floor.
     """
     records: list[str] = []
     handler = logging.Handler(logging.DEBUG)
@@ -125,7 +127,7 @@ def captured_logs() -> Iterator[list[str]]:
     root_level, redis_level = root.level, redis_logger.level
     root.addHandler(handler)
     root.setLevel(logging.DEBUG)
-    redis_logger.setLevel(logging.DEBUG)
+    redis_logger.setLevel(logging.INFO)
     try:
         yield records
     finally:

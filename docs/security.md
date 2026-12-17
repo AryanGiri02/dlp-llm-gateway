@@ -173,7 +173,7 @@ reachable only from the gateway hosts.
   redis-py's warning for a server without `HELLO` cannot print the host and
   port. A wrong-password test checks
   that no host or password (encoded or decoded) reaches the error, its traceback
-  or DEBUG logs, and
+  or redis-py's logs at the INFO level `from_url` enforces, and
   its assertions use fixed messages so a failure cannot print them either.
   There is no `.env` file. Only the account owner creates the database and
   handles the URL, in their own terminal.
