@@ -12,7 +12,7 @@ adds adapters or features without changing earlier behaviour.
 - Free text is not scanned. Tests pin this, and it remains the behaviour when no
   detector is passed.
 
-## V1: submission (this version)
+## V1: submission (merged into `main`)
 
 - Free-text protection through the optional keyword-only `detector=`: local
   patterns, a Presidio adapter that runs offline, a composite detector, and the
@@ -22,14 +22,24 @@ adds adapters or features without changing earlier behaviour.
 - Interactive CLI demo: `python -m dlp_gateway.demo`.
 - `pyproject.toml` with pinned optional dependencies, and this documentation.
 
-## V2: optional extensions (not part of this submission)
+## V2: optional extensions (this version)
 
-Possible later work, behind the existing Protocols:
+Built behind the existing Protocols; the default path is unchanged and offline:
 
-- A real model adapter (a `model_call` implementation; no key is committed).
-- A shared token store adapter such as Redis, and an inactivity expiry.
+- Shared `TokenStore` contract tests, run against every store.
+- A Redis-compatible token store (`redis_store.RedisTokenStore`) with optional
+  idle expiry. Evidence: fake-backed (an in-process fake of redis-py 8.2.1).
+
+Deferred, not built:
+
+- A real-server and two-process proof for the Redis store.
+- An atomic Redis delete (a deletion marker checked by a Lua script or a
+  `WATCH` transaction), so a write racing `delete_scope` cannot keep raw values
+  when `idle_ttl_ms` is off.
 - A production trace sink adapter.
-- A small local browser UI over the same gateway code.
+- A local browser UI (it needs the gateway extracted into a service first).
+- Streaming and async support.
+- Inactivity expiry for the in-memory store.
 
 Out of scope in every stage: LLM-based PII detection, deployment, malicious
 insider protection and encryption at rest.

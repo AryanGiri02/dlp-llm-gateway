@@ -24,18 +24,36 @@ problem.
   employee record is the HR system's decision. The gateway only reduces what an
   already authorized request sends to the model.
 - **Logging.** The gateway modules do not log. Presidio's own logger is raised
-  to WARNING because its DEBUG output contains analyzed text. Tests capture root
+  to WARNING because its DEBUG output contains analyzed text. With the optional
+  Redis store, `RedisTokenStore.from_url` raises the `redis` logger to INFO,
+  because redis-py's DEBUG records for a failed call include the server host;
+  keep it there yourself if you inject your own client. redis-py also logs one
+  WARNING naming the server host and port (no password, values or tokens) when
+  the server or a proxy does not support `HELLO` (RESP3) and it falls back to
+  RESP2; use a server that supports it or filter that record. Tests capture root
   DEBUG logs, stdout and stderr and check them for canary values.
 - **Errors** carry fixed reasons, never values, tokens or scope ids, and do not
   chain the original exception.
-- **Offline.** No module opens a network connection. The real-engine tests block
-  socket connects and pass. Installing the optional Presidio extra needs network
-  once.
+- **Offline by default.** The default path opens no network connection; the
+  real-engine tests block socket connects and pass. The optional Redis store
+  connects only when you configure it. Installing the optional Presidio extra
+  needs network once.
 - **Local cache write.** With Presidio, tldextract (used by its email
   recognizer) writes a public-suffix cache file and a lock file outside the
   repository, by default under `~/.cache/python-tldextract/` (or under
   `XDG_CACHE_HOME`). Set `TLDEXTRACT_CACHE` to move it. The files hold the
   public-suffix list, not analyzed text.
+- **A Redis server, when used, joins the trust boundary:** it holds raw values in
+  token fields. On one host, bind it to `127.0.0.1`. Several hosts sharing one
+  server need TLS (`rediss://`; `from_url` rejects URLs that set
+  `ssl_cert_reqs`, `ssl_check_hostname` or `ssl_exclude_verify_flags`, so
+  redis-py's certificate and host name checks stay on), a dedicated ACL user
+  with a strong password
+  instead of the `default` user, and a private network that allows the port only
+  from the gateway hosts, never from the internet; no multi-host setup is tested
+  here. The URL carries the password, so read it from an environment variable
+  (the README uses `DLP_REDIS_URL`), never from code. Encryption at rest stays
+  out of scope.
 - **Data.** All data in the repository is synthetic: `.test` email domains,
   `555` phone numbers, `000-` SSNs, `TEST-` bank accounts and `E-####` ids.
 
@@ -86,8 +104,40 @@ problem.
   are returned literally; unresolved ones are counted in the trace. Whether to
   rehydrate text shown to users is an open product decision.
 - **Session cleanup** is explicit (`delete_scope`, the agent's `close()`) or
-  happens at process exit. There is no inactivity expiry yet, and the in-memory
-  store keeps used scope tags for its lifetime.
+  happens at process exit. The in-memory store has no inactivity expiry and
+  keeps used scope tags for its lifetime; the optional Redis store can expire
+  idle scopes (`idle_ttl_ms`).
+- **The Redis evidence is fake-only.** Its contract, race and expiry tests run
+  against an in-process fake; no real server or multi-process proof has been
+  run.
+- **Redis retention.** The tag set and per-tag counters are kept forever (an
+  estimated 100-200 bytes per session), and every instance sharing a server must
+  use the same `idle_ttl_ms`.
+- **Redis delete races can keep raw values.** `delete_scope` is a check followed
+  by a delete, not one transaction. A write from another instance that races the
+  delete can recreate the session's key with its raw value, and a scope
+  recreated in between can be deleted too. With `idle_ttl_ms` set, a recreated
+  key expires after the idle time. Without it, the raw value stays on the server
+  indefinitely, until someone deletes the key, even though the session was
+  closed, so set `idle_ttl_ms` whenever more than one instance can write to a
+  session. The data stays in its own scope, and old placeholders are never
+  re-bound to another value. Deferred fix: a deletion marker checked atomically
+  by a Lua script or a `WATCH` transaction.
+- **Redis waits are bounded per socket wait and attempt, not per call.** One
+  lock per store instance is held across network I/O, so a slow server delays
+  every session using that instance. `from_url` sets 2-second socket and
+  connect timeouts and 1 retry with no backoff (each configurable, capped at 30
+  seconds and 3 retries) and rejects URLs that would override them, including
+  `retry=`. A server that stops replying fails a call closed after about
+  `(retries + 1) × socket_timeout`. A server that answers slowly but within
+  the timeout each time has no total deadline, and DNS lookup is not covered
+  by the connect timeout. An injected client keeps its own limits (a plain
+  `redis.Redis()` retries up to 10 times).
+- **Redis value digests are not protection.** Field names use unkeyed SHA-256
+  digests of the value. Anyone who can list a hash's fields can test guesses for
+  low-entropy values such as phone numbers, and the raw values are in the same
+  hash anyway. The digests are lookup keys only; treating them as protection
+  would need a keyed HMAC.
 - **Traces grow with the session.** Each turn replays the history, so its
   request trace includes earlier placeholders; F3's "nothing logged" holds for a
   conversation with no PII.

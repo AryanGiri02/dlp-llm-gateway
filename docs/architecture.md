@@ -19,7 +19,7 @@ error; nothing reaches the model, store or trace.
 |---|---|---|
 | Model | a callable `model_call(messages, tools)` | supplied by the caller (`agent.scripted_model` in tests and the demo) |
 | Field policy | `protection.FieldDecider` | `policy.FieldPolicy`, built from JSON-compatible config |
-| Token store | `store.TokenStore`; `store.KnownValueTokenStore` when `detector` is given | `store.InMemoryTokenStore` (thread-safe, per process) |
+| Token store | `store.TokenStore`; `store.KnownValueTokenStore` when `detector` is given | `store.InMemoryTokenStore` (thread-safe, per process); `redis_store.RedisTokenStore` (optional; implements both) |
 | Trace sink | `trace.TraceSink` | `trace.InMemoryTraceSink` |
 | Free-text detector | `detector.Detector` | `PatternDetector`, `PresidioDetector`, `CompositeDetector` |
 
@@ -38,6 +38,7 @@ error; nothing reaches the model, store or trace.
 | `gateway` | The wrapper that orders all of the above |
 | `agent` | Stand-in three-step agent and fake HR tools; imports nothing from the gateway |
 | `demo` | Interactive CLI over the same stack |
+| `redis_store` | Optional shared store: one hash per scope, every scope read/write a MULTI/EXEC; permanent tag set and per-tag counters; optional idle expiry |
 
 ## One call, in order
 
@@ -77,6 +78,11 @@ There are no retries.
   workflows and turns of a session. The token format `[CATEGORY_N_TAG]` adds a
   random six-character tag per scope that never contains the scope ids and is
   never reused, so a placeholder from another scope cannot resolve.
+- **Tokens are minted once ever.** In the Redis store, per-tag counters live
+  outside the deletable and expiring scope keys. An earlier layout kept them in
+  the scope's own data, and a writer racing a delete could restart the counter
+  and re-bind a deleted placeholder to another person; moving the counters out
+  fixed that race, and a regression test reproduces it.
 - **Validate before mutating.** Dry runs and planning happen before any token is
   minted, so a rejected call leaves the store untouched.
 - **Trace before rehydrate.** The response is traced tokenized, then rehydrated.
