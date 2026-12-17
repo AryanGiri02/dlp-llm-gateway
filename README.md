@@ -161,18 +161,23 @@ real URLs out of code, shell history and logs.
   that instance waits too. `from_url` therefore passes its own limits to
   redis-py instead of redis-py's defaults: `socket_timeout=2.0` and
   `socket_connect_timeout=2.0` seconds (each above 0 and at most 30) and
-  `retries=1` (0-3, re-sent with no backoff). With a server that accepts the
-  connection and then never replies, one call fails closed after about
+  `retries=1` (0-3, re-sent with no backoff). These limits bound each socket
+  wait and each attempt, not the total time of a call. A server that accepts
+  the connection and then never replies fails a call closed after about
   `(retries + 1) × socket_timeout`, about 4 seconds with the defaults (measured
-  with scaled-down timeouts on a loopback socket, not a real server). A server
-  that never accepts the connection is bounded the same way by
-  `socket_connect_timeout` (derived from redis-py's source, not measured). The URL
-  query string must not set `socket_timeout`, `socket_connect_timeout`,
-  `timeout`, `retry_on_timeout` or `retry_on_error`, because redis-py would let
-  them override these limits; such a URL is rejected. A client you build and
-  inject yourself keeps its own limits: a plain `redis.Redis()` makes up to 11
-  attempts with backoff (measured the same way), which with its 5-second
-  timeouts is about a minute per call (derived, not measured).
+  on a loopback socket, not a real server). A server that never accepts the
+  connection is bounded the same way by `socket_connect_timeout`. A server that
+  answers slowly, but each time within `socket_timeout`, can make one call take
+  much longer, because a call makes up to five round trips plus the connection
+  handshake and each wait restarts the timeout. Name lookup (DNS) happens
+  before the connect timeout applies, so a stalled resolver is not bounded by
+  it; an IP address avoids the lookup. The URL query string must not set
+  `socket_timeout`, `socket_connect_timeout`, `timeout`, `retry`,
+  `retry_on_timeout` or `retry_on_error`, because redis-py would let them
+  override these limits; such a URL is rejected. A client you build and inject
+  yourself keeps its own limits: a plain `redis.Redis()` makes up to 11
+  attempts with backoff, which with its 5-second timeouts is about a minute
+  when the server never replies (derived, not measured at 5 seconds).
 - **Errors.** Invalid limits, a bad URL, a missing `redis` package and every
   client or reply failure raise `TokenStoreError` with a fixed message and no
   chained exception. A misspelled option is a normal Python `TypeError` naming
@@ -193,15 +198,25 @@ real URLs out of code, shell history and logs.
   twice.
 - **Deployment.** The server holds raw values, so it is part of the trust
   boundary. For one host, bind it to `127.0.0.1`. Several hosts sharing one
-  server need TLS (`rediss://` URLs; redis-py 8.2.1 requires a valid
-  certificate and checks the host name by default), a dedicated ACL user
-  with a strong password instead of the `default` user, and a private network with the port allowed only from the
-  gateway hosts, never from the internet. This repository does not test any
-  multi-host setup.
+  server need TLS (`rediss://` URLs), a dedicated ACL user with a strong
+  password instead of the `default` user, and a private network with the port
+  allowed only from the gateway hosts, never from the internet. redis-py 8.2.1
+  requires a valid certificate and checks the host name by default. Its URL
+  query could turn both off, so `from_url` rejects a URL that sets
+  `ssl_cert_reqs`, `ssl_check_hostname` or `ssl_exclude_verify_flags`; other
+  TLS options, such as `ssl_ca_certs` for a private CA, pass through. This
+  repository does not test TLS or any multi-host setup.
 - **Logging.** The adapter never logs. redis-py's own DEBUG records for a failed
   call include the server host, so `from_url` raises the `redis` logger to INFO
   (a stricter level you set is kept). If you inject your own client, keep the
-  `redis` logger at INFO or higher yourself.
+  `redis` logger at INFO or higher yourself. One redis-py WARNING is not hidden
+  by this: when the server or a proxy in front of it does not support the
+  `HELLO` command (RESP3), redis-py 8.2.1 logs "Server/proxy at host:port does
+  not support HELLO" and falls back to RESP2. It names the host and port, never
+  the password, values or tokens. Use a server that supports `HELLO` (Redis 6
+  or later, or Valkey), or filter that record in your logging setup. `from_url`
+  does not set `protocol=2`, the switch redis-py suggests, because the adapter
+  and its fake are checked only against redis-py's default protocol.
 - **Evidence:** the shared store contract, races and expiry tests run against an
   in-process fake that models redis-py 8.2.1 reply types and signatures; no
   real server or multi-process run is part of this repository's evidence.

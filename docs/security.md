@@ -27,7 +27,10 @@ problem.
   to WARNING because its DEBUG output contains analyzed text. With the optional
   Redis store, `RedisTokenStore.from_url` raises the `redis` logger to INFO,
   because redis-py's DEBUG records for a failed call include the server host;
-  keep it there yourself if you inject your own client. Tests capture root
+  keep it there yourself if you inject your own client. redis-py also logs one
+  WARNING naming the server host and port (no password, values or tokens) when
+  the server or a proxy does not support `HELLO` (RESP3) and it falls back to
+  RESP2; use a server that supports it or filter that record. Tests capture root
   DEBUG logs, stdout and stderr and check them for canary values.
 - **Errors** carry fixed reasons, never values, tokens or scope ids, and do not
   chain the original exception.
@@ -42,7 +45,10 @@ problem.
   public-suffix list, not analyzed text.
 - **A Redis server, when used, joins the trust boundary:** it holds raw values in
   token fields. On one host, bind it to `127.0.0.1`. Several hosts sharing one
-  server need TLS (`rediss://`), a dedicated ACL user with a strong password
+  server need TLS (`rediss://`; `from_url` rejects URLs that set
+  `ssl_cert_reqs`, `ssl_check_hostname` or `ssl_exclude_verify_flags`, so
+  redis-py's certificate and host name checks stay on), a dedicated ACL user
+  with a strong password
   instead of the `default` user, and a private network that allows the port only
   from the gateway hosts, never from the internet; no multi-host setup is tested
   here. The URL carries the password, so read it from an environment variable
@@ -117,13 +123,16 @@ problem.
   session. The data stays in its own scope, and old placeholders are never
   re-bound to another value. Deferred fix: a deletion marker checked atomically
   by a Lua script or a `WATCH` transaction.
-- **Redis waits are bounded per call, not avoided.** One lock per store instance
-  is held across network I/O, so a slow server delays every session using that
-  instance. `from_url` sets 2-second socket and connect timeouts and 1 retry
-  with no backoff (each configurable, capped at 30 seconds and 3 retries) and
-  rejects URLs that would override them; a server that stops replying fails a
-  call closed after about `(retries + 1) × socket_timeout`. An injected client
-  keeps its own limits (a plain `redis.Redis()` retries up to 10 times).
+- **Redis waits are bounded per socket wait and attempt, not per call.** One
+  lock per store instance is held across network I/O, so a slow server delays
+  every session using that instance. `from_url` sets 2-second socket and
+  connect timeouts and 1 retry with no backoff (each configurable, capped at 30
+  seconds and 3 retries) and rejects URLs that would override them, including
+  `retry=`. A server that stops replying fails a call closed after about
+  `(retries + 1) × socket_timeout`. A server that answers slowly but within
+  the timeout each time has no total deadline, and DNS lookup is not covered
+  by the connect timeout. An injected client keeps its own limits (a plain
+  `redis.Redis()` retries up to 10 times).
 - **Redis value digests are not protection.** Field names use unkeyed SHA-256
   digests of the value. Anyone who can list a hash's fields can test guesses for
   low-entropy values such as phone numbers, and the raw values are in the same
