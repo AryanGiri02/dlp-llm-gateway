@@ -28,14 +28,17 @@ problem.
   DEBUG logs, stdout and stderr and check them for canary values.
 - **Errors** carry fixed reasons, never values, tokens or scope ids, and do not
   chain the original exception.
-- **Offline.** No module opens a network connection. The real-engine tests block
-  socket connects and pass. Installing the optional Presidio extra needs network
-  once.
+- **Offline by default.** The default path opens no network connection; the
+  real-engine tests block socket connects and pass. The optional Redis store
+  connects only when you configure it. Installing the optional Presidio extra
+  needs network once.
 - **Local cache write.** With Presidio, tldextract (used by its email
   recognizer) writes a public-suffix cache file and a lock file outside the
   repository, by default under `~/.cache/python-tldextract/` (or under
   `XDG_CACHE_HOME`). Set `TLDEXTRACT_CACHE` to move it. The files hold the
   public-suffix list, not analyzed text.
+- **A Redis server, when used, joins the trust boundary:** it holds raw values in
+  token fields. Bind it to localhost; encryption at rest stays out of scope.
 - **Data.** All data in the repository is synthetic: `.test` email domains,
   `555` phone numbers, `000-` SSNs, `TEST-` bank accounts and `E-####` ids.
 
@@ -86,8 +89,20 @@ problem.
   are returned literally; unresolved ones are counted in the trace. Whether to
   rehydrate text shown to users is an open product decision.
 - **Session cleanup** is explicit (`delete_scope`, the agent's `close()`) or
-  happens at process exit. There is no inactivity expiry yet, and the in-memory
-  store keeps used scope tags for its lifetime.
+  happens at process exit. The in-memory store has no inactivity expiry and
+  keeps used scope tags for its lifetime; the optional Redis store can expire
+  idle scopes (`idle_ttl_ms`).
+- **The Redis evidence is fake-only.** Its contract, race and expiry tests run
+  against an in-process fake; no real server or multi-process proof has been
+  run.
+- **Redis retention.** The tag set and per-tag counters are kept forever (an
+  estimated 100-200 bytes per session), and every instance sharing a server must
+  use the same `idle_ttl_ms`.
+- **Redis delete races.** After a delete, a writer that was already in flight can
+  carry its data into the session's next lifetime, within the same scope only.
+  `delete_scope` is a check followed by a delete, not one transaction, so a
+  scope recreated in between can be deleted too. Old placeholders are never
+  re-bound to another value.
 - **Traces grow with the session.** Each turn replays the history, so its
   request trace includes earlier placeholders; F3's "nothing logged" holds for a
   conversation with no PII.

@@ -11,8 +11,10 @@ def gateway(model_call, policy, store, trace_sink) -> wrapped(messages, tools, c
 # ctx = {"tenant_id", "session_id", "run_id"}
 ```
 
-Everything runs locally on synthetic data. There is no hosted model, no API key,
-no network call at runtime and no real personal data anywhere in this repository.
+By default everything runs locally on synthetic data: no hosted model, no API
+key, no network call at runtime and no real personal data. One optional V2
+path, described below, can connect to a Redis-compatible server; it is not used
+unless you turn it on.
 
 ## What it does
 
@@ -46,6 +48,9 @@ See [docs/architecture.md](docs/architecture.md) for the design,
 - Optional free-text engine (the `presidio` extra): presidio-analyzer 2.2.366,
   spaCy 3.8.21 and the spaCy English model en_core_web_sm 3.8.0. All are MIT
   licensed and run locally.
+- Optional: redis-py 8.2.1 (the `redis` extra, MIT) and a Redis-compatible
+  server such as Valkey (BSD-3-Clause). Neither is installed or needed for the
+  default run.
 
 ## Quick start (standard library only)
 
@@ -124,6 +129,39 @@ call. A complete example
 policy is in [`tst/acceptance_policy.json`](tst/acceptance_policy.json), and the
 same rules are in `dlp_gateway.demo.DEMO_POLICY`.
 
+## Optional: shared token store (Redis-compatible)
+
+`RedisTokenStore` implements `TokenStore` and `KnownValueTokenStore` on a
+Redis-compatible server, so it also works with `detector=` and several gateway
+processes can share one session's tokens.
+
+```bash
+python -m pip install -e '.[redis]'
+```
+
+```python
+from dlp_gateway.redis_store import RedisTokenStore
+
+store = RedisTokenStore.from_url("redis://127.0.0.1:6379/0", idle_ttl_ms=3_600_000)
+```
+
+Put credentials only in an environment variable you read yourself, never in
+code.
+
+- **`idle_ttl_ms`.** `None` (the default) means no expiry. Otherwise it must be
+  an integer from 1,000 to 2,592,000,000 ms (30 days). `get_or_create`,
+  `resolve` and `known_values` refresh it; `delete_scope` never does. **Every
+  instance sharing a server must use the same value.**
+- **Permanent keys.** The tag set and the per-tag counter keys are never deleted
+  or expired, so a placeholder can never be re-bound to another value. They use
+  roughly 100-200 bytes per session, kept forever (an estimate).
+- **Retries.** redis-py's default client may resend a command after a connection
+  error. The adapter itself never retries, and a resent write is safe because
+  the write is verified by reading it back.
+- **Evidence:** the shared store contract, races and expiry tests run against an
+  in-process fake that models redis-py 8.2.1 reply types; no real server or
+  multi-process run is part of this repository's evidence.
+
 ## Acceptance coverage
 
 `tst/test_acceptance.py` runs each fixture on the composed stack (agent or
@@ -153,7 +191,8 @@ turns are still traced (placeholders only).
 
 ```
 src/dlp_gateway/   contracts, policy, protection, store, rehydration, trace,
-                   detector, free_text, gateway, agent (stand-in + fake HR), demo
+                   detector, free_text, gateway, agent (stand-in + fake HR), demo,
+                   redis_store (optional)
 tst/               unit, integration and acceptance tests; acceptance policy/map
 docs/              architecture, security and limitations, stages
 ```
@@ -167,6 +206,10 @@ docs/              architecture, security and limitations, stages
 | spaCy | 3.8.21 | MIT |
 | en_core_web_sm (spaCy model) | 3.8.0 | MIT |
 | hatchling (build backend, install only) | 1.33.0 | MIT |
+| redis-py (optional `redis` extra) | 8.2.1 | MIT |
+
+Valkey (BSD-3-Clause) is an external program that this repository does not
+install.
 
 The 53 packages pulled in by the `presidio` extra were checked from their
 installed metadata. All are open source: permissive (MIT, BSD, Apache-2.0, ISC,
