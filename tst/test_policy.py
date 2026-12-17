@@ -86,8 +86,15 @@ class FieldPathTest(unittest.TestCase):
         self.assertEqual(("manager", "name"), parse_field_path("manager.name"))
         self.assertEqual(("contacts", "[]", "phone"), parse_field_path("contacts.[].phone"))
 
+    def test_parses_root_array_paths(self):
+        self.assertEqual(("[]", "name"), parse_field_path("[].name"))
+        self.assertEqual(("[]",), parse_field_path("[]"))
+        self.assertEqual(("[]", "[]", "id"), parse_field_path("[].[].id"))
+
     def test_rejects_invalid_paths(self):
-        for text in ("", "a..b", ".a", "a.", "[].a", "a b", "a.[0]", None, 3):
+        for text in (
+            "", "a..b", ".a", "a.", ".[].a", "[]a", "[ ]", "[0].a", "a b", "a.[0]", None, 3,
+        ):
             with self.subTest(text=text):
                 with self.assertRaises(ValueError):
                     parse_field_path(text)
@@ -122,6 +129,26 @@ class DecideTest(unittest.TestCase):
         )
         with self.assertRaises(PolicyCoverageError):
             self.policy.decide("lookup_employee", result, ("manager",))
+
+    def test_root_array_tool_result_can_be_covered(self):
+        contract = ToolContract.from_config(
+            {"tools": {"list_employees": {"tool_result": ["[].name", "[].department"]}}}
+        )
+        policy = FieldPolicy.from_config(
+            {
+                "rules": [
+                    _rule("list_employees", "tool_result", "[].name", "tokenize", "NAME"),
+                    _rule("list_employees", "tool_result", "[].department", "allow"),
+                ]
+            },
+            contract,
+        )
+        self.assertEqual(
+            Decision(Action.TOKENIZE, "NAME"),
+            policy.decide("list_employees", Direction.TOOL_RESULT, ("[]", "name")),
+        )
+        with self.assertRaises(PolicyCoverageError):
+            policy.decide("list_employees", Direction.TOOL_RESULT, ("name",))
 
     def test_tools_and_directions_are_separate(self):
         self.assertEqual(
@@ -316,6 +343,14 @@ class ContractConfigValidationTest(unittest.TestCase):
             "bad_path": ({"tools": {"t": {"tool_result": [SECRET]}}}, "contract.t.tool_result[0]: invalid field path"),
             "duplicate_path": ({"tools": {"t": {"tool_result": ["a", "a"]}}}, "contract.t.tool_result[1]: duplicate path"),
             "overlapping_path": ({"tools": {"t": {"tool_result": ["a", "a.b"]}}}, "contract.t.tool_result: a path overlaps a longer path"),
+            "container_and_leaf_path": (
+                {"tools": {"t": {"tool_result": ["manager", "manager.ssn"]}}},
+                "contract.t.tool_result: a path overlaps a longer path",
+            ),
+            "root_array_and_item_path": (
+                {"tools": {"t": {"tool_result": ["[]", "[].name"]}}},
+                "contract.t.tool_result: a path overlaps a longer path",
+            ),
         }
         for label, (config, issue) in cases.items():
             with self.subTest(case=label):
@@ -356,6 +391,49 @@ class ImmutabilityTest(unittest.TestCase):
         policy = FieldPolicy(rules=rules)
         rules.clear()
         self.assertEqual(Decision(Action.ALLOW), policy.decide("t", Direction.TOOL_RESULT, ("a",)))
+
+    def test_direct_construction_rejects_malformed_rules(self):
+        good_key = ("t", Direction.TOOL_RESULT, ("a",))
+        cases = {
+            "not_mapping": ([(good_key, Decision(Action.ALLOW))], "policy.rules: expected a mapping"),
+            "string_key": ({SECRET: Decision(Action.ALLOW)}, "policy.rules: invalid rule key"),
+            "short_key": ({("t", Direction.TOOL_RESULT): Decision(Action.ALLOW)}, "policy.rules: invalid rule key"),
+            "bad_tool": ({(SECRET, Direction.TOOL_RESULT, ("a",)): Decision(Action.ALLOW)}, "policy.rules: invalid rule key"),
+            "string_direction": ({("t", "tool_result", ("a",)): Decision(Action.ALLOW)}, "policy.rules: invalid rule key"),
+            "string_path": ({("t", Direction.TOOL_RESULT, "a"): Decision(Action.ALLOW)}, "policy.rules: invalid rule key"),
+            "empty_path": ({("t", Direction.TOOL_RESULT, ()): Decision(Action.ALLOW)}, "policy.rules: invalid rule key"),
+            "bad_segment": ({("t", Direction.TOOL_RESULT, (SECRET,)): Decision(Action.ALLOW)}, "policy.rules: invalid rule key"),
+            "string_decision": ({good_key: "allow"}, "policy.rules: invalid decision"),
+            "object_decision": ({good_key: object()}, "policy.rules: invalid decision"),
+            "secret_decision": ({good_key: SECRET}, "policy.rules: invalid decision"),
+        }
+        for label, (rules, issue) in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(PolicyConfigError) as caught:
+                    FieldPolicy(rules=rules)
+                self.assertEqual((issue,), caught.exception.issues)
+                self.assertNotIn(SECRET, str(caught.exception))
+
+    def test_decision_validates_action_and_category_pairing(self):
+        self.assertEqual("NAME", Decision(Action.TOKENIZE, "NAME").category)
+        self.assertIsNone(Decision(Action.ALLOW).category)
+        cases = {
+            "tokenize_without_category": ((Action.TOKENIZE,), "decision: tokenize needs a category"),
+            "tokenize_none": ((Action.TOKENIZE, None), "decision: tokenize needs a category"),
+            "tokenize_empty": ((Action.TOKENIZE, "  "), "decision: tokenize needs a category"),
+            "tokenize_non_string": ((Action.TOKENIZE, ["NAME"]), "decision: tokenize needs a category"),
+            "strip_with_category": ((Action.STRIP, SECRET), "decision: category is only valid for tokenize"),
+            "allow_with_category": ((Action.ALLOW, "NAME"), "decision: category is only valid for tokenize"),
+            "allow_with_empty_category": ((Action.ALLOW, ""), "decision: category is only valid for tokenize"),
+            "string_action": (("allow",), "decision: unknown action"),
+            "secret_action": ((SECRET,), "decision: unknown action"),
+        }
+        for label, (args, issue) in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(PolicyConfigError) as caught:
+                    Decision(*args)
+                self.assertEqual((issue,), caught.exception.issues)
+                self.assertNotIn(SECRET, str(caught.exception))
 
     def test_decision_is_immutable_and_defaults_to_no_category(self):
         decision = Decision(Action.STRIP)

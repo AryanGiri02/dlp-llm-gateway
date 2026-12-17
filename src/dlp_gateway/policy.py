@@ -11,7 +11,8 @@ and nothing is inferred from a field name. At runtime, a path outside the
 policy raises PolicyCoverageError before any model use.
 
 Paths are dotted key names, e.g. "emergency_contact.phone". The segment "[]"
-stands for every element of a JSON array, e.g. "contacts.[].email".
+stands for every element of a JSON array, e.g. "contacts.[].email"; a leading
+"[]" addresses a payload whose root is an array, e.g. "[].name".
 shortcut: keys must match [A-Za-z_][A-Za-z0-9_]*; quote/escape support is
 needed only if a tool contract uses other key characters.
 
@@ -91,10 +92,23 @@ class Action(Enum):
 
 @dataclass(frozen=True, slots=True)
 class Decision:
-    """The rule outcome for one field; category is set only for TOKENIZE."""
+    """The rule outcome for one field; category is set only for TOKENIZE.
+
+    Construction checks the pairing only. from_config additionally checks the
+    category against the supported set.
+    """
 
     action: Action
     category: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.action, Action):
+            raise PolicyConfigError(["decision: unknown action"])
+        if self.action is Action.TOKENIZE:
+            if not isinstance(self.category, str) or not self.category.strip():
+                raise PolicyConfigError(["decision: tokenize needs a category"])
+        elif self.category is not None:
+            raise PolicyConfigError(["decision: category is only valid for tokenize"])
 
 
 def parse_field_path(text: object) -> FieldPath:
@@ -102,12 +116,21 @@ def parse_field_path(text: object) -> FieldPath:
     if not isinstance(text, str) or not text:
         raise ValueError("invalid field path")
     segments = tuple(text.split("."))
-    for segment in segments:
-        if segment != ARRAY_ITEM and not _KEY_PATTERN.fullmatch(segment):
-            raise ValueError("invalid field path")
-    if segments[0] == ARRAY_ITEM:
+    if not _is_field_path(segments):
         raise ValueError("invalid field path")
     return segments
+
+
+def _is_field_path(path: object) -> bool:
+    return (
+        isinstance(path, tuple)
+        and len(path) > 0
+        and all(
+            isinstance(segment, str)
+            and (segment == ARRAY_ITEM or _KEY_PATTERN.fullmatch(segment) is not None)
+            for segment in path
+        )
+    )
 
 
 def _location(tool: str, direction: Direction, path: FieldPath) -> str:
@@ -131,6 +154,12 @@ class ToolContract:
 
     Config shape: {"tools": {"<tool>": {"tool_input": ["path", ...],
     "tool_result": ["path", ...]}}}. Both directions are optional per tool.
+
+    Each path names a JSON primitive leaf (string, number, boolean or null),
+    never an object or array. A path that overlaps a longer path is rejected
+    here. This module has no payload types, so the message protection pipeline
+    must reject a payload whose value at a contract path is an object or array
+    rather than apply the decision to the whole subtree.
     """
 
     paths: Mapping[tuple[str, Direction], frozenset[FieldPath]]
@@ -190,11 +219,29 @@ class ToolContract:
 
 @dataclass(frozen=True, slots=True)
 class FieldPolicy:
-    """Explicit rules that cover a ToolContract exactly; build with from_config."""
+    """Explicit rules that cover a ToolContract exactly; build with from_config.
+
+    Only from_config checks coverage against a ToolContract and the supported
+    categories. Direct construction checks key and value types only, so the
+    gateway must be given a policy built by from_config.
+    """
 
     rules: Mapping[tuple[str, Direction, FieldPath], Decision]
 
     def __post_init__(self) -> None:
+        if not isinstance(self.rules, Mapping):
+            raise PolicyConfigError(["policy.rules: expected a mapping"])
+        for key, decision in self.rules.items():
+            if not (
+                isinstance(key, tuple)
+                and len(key) == 3
+                and _is_tool_name(key[0])
+                and isinstance(key[1], Direction)
+                and _is_field_path(key[2])
+            ):
+                raise PolicyConfigError(["policy.rules: invalid rule key"])
+            if not isinstance(decision, Decision):
+                raise PolicyConfigError(["policy.rules: invalid decision"])
         object.__setattr__(self, "rules", MappingProxyType(dict(self.rules)))
 
     @classmethod
@@ -231,6 +278,7 @@ class FieldPolicy:
         rules: dict[tuple[str, Direction, FieldPath], Decision] = {}
         for index, raw in enumerate(raw_rules):
             where = f"policy.rules[{index}]"
+            issues_before = len(issues)
             if not isinstance(raw, Mapping):
                 issues.append(f"{where}: expected an object")
                 continue
@@ -257,9 +305,7 @@ class FieldPolicy:
                 issues.append(f"{where}: tokenize needs a supported category")
             if action is not Action.TOKENIZE and "category" in raw:
                 issues.append(f"{where}: category is only valid for tokenize")
-            if path is None or direction is None or action is None:
-                continue
-            if not _is_tool_name(tool):
+            if len(issues) > issues_before:
                 continue
             key = (tool, direction, path)
             if key in rules:
