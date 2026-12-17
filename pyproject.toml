@@ -18,6 +18,8 @@ presidio = [
     "spacy==3.8.21",
     "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
 ]
+# Client for RedisTokenStore.from_url (redis-py, MIT); servers such as Valkey (BSD-3-Clause).
+redis = ["redis==8.2.1"]
 
 [tool.hatch.metadata]
 # Needed for the pinned spaCy model, installed from spaCy's own release wheel.
