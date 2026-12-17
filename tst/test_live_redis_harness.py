@@ -556,15 +556,45 @@ class LatencyStatisticsTest(unittest.TestCase):
             return RedisTokenStore(PingRedis(server), key_prefix=RUN)
 
         rows = live_redis_latency.measure(
-            make_store, Inspector(PingRedis(server)).ping, samples=5, warmup=1, cold=2, contended_seconds=0.05
+            make_store, Inspector(PingRedis(server)).ping, samples=5, warmup=1, cold=2, contended_calls=3
         )
         expected = ["cold connect (first command)", "PING (baseline RTT)", *live_redis_latency.EXPECTED_ROUND_TRIPS]
         self.assertEqual([*expected, "contended get_or_create"], list(rows))
         self.assertTrue(all(rows[name]["n"] == 5 for name in live_redis_latency.EXPECTED_ROUND_TRIPS))
         self.assertGreater(rows["contended get_or_create"]["throughput_ops_s"], 0)
+        self.assertEqual(16 * 3, rows["contended get_or_create"]["n"])
         self.assertEqual(2 + 1 + 4, len(built), "cold stores, one warm store, four contended instances")
         self.assertGreater(cleanup(RUN, Inspector(FakeRedis(server))), 0)
         self.assertEqual({}, server.snapshot())
+
+    def test_expected_round_trips_match_the_adapter_on_the_fake(self):
+        server = FakeRedisServer()
+        trips = []
+
+        def count(name, args):
+            if name == "execute" or not server.in_exec:
+                trips.append(name)
+
+        store = RedisTokenStore(FakeRedis(server, before_command=count), key_prefix=RUN)
+        main, known = scope(session="session-main"), scope(session="session-known")
+        token = store.get_or_create(main, "EMAIL", "zz-person-0@example.test")
+        for index in range(10):
+            store.get_or_create(known, "EMAIL", f"zz-person-{index}@example.test")
+        store.get_or_create(scope(session="session-gone"), "EMAIL", "zz-person-1@example.test")
+        calls = {
+            "get_or_create hit": lambda: store.get_or_create(main, "EMAIL", "zz-person-0@example.test"),
+            "new value in existing scope": lambda: store.get_or_create(main, "EMAIL", "zz-person-new@example.test"),
+            "first value in new scope": lambda: store.get_or_create(scope(session="session-new"), "EMAIL", "zz-a@example.test"),
+            "resolve": lambda: store.resolve(main, token),
+            "known_values (10 values)": lambda: store.known_values(known),
+            "delete_scope": lambda: store.delete_scope(scope(session="session-gone")),
+        }
+        self.assertEqual(list(live_redis_latency.EXPECTED_ROUND_TRIPS), list(calls))
+        for name, call in calls.items():
+            with self.subTest(name=name):
+                trips.clear()
+                call()
+                self.assertEqual(live_redis_latency.EXPECTED_ROUND_TRIPS[name], len(trips))
 
     def test_probe_refuses_to_run_unless_opted_in(self):
         for values, message in ((env(flag=None), live_redis.NOT_OPTED_IN), (env(url=PLAIN_URL), live_redis.NOT_TLS)):

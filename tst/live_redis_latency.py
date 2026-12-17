@@ -7,17 +7,24 @@ own shell (see tst/live_redis.py). Run:
 
 It measures, single-threaded on one warm store unless noted: cold connect
 (first command on a new store), baseline PING round trip, and each store
-operation, then a contended run (4 instances x 4 threads). It prints one
-summary table: p50, p95, p99, max and mean in milliseconds per operation,
-plus p50 / PING p50 as measured round trips next to the count expected from
-the adapter code. It never prints the URL or host, keeps no raw samples, and
-removes every key under its own dlpv21-* prefix at the end. Only synthetic
-values are used. A full run sends roughly 10K commands (estimate).
+operation, then a contended run (4 instances x 4 threads, a fixed number of
+calls each). It prints one summary table: p50, p95, p99, max and mean in
+milliseconds per operation, plus p50 / PING p50 as measured round trips next
+to the count expected from the adapter code. It never prints the URL or host
+(the redis logger is held at ERROR), keeps no raw samples, removes every key
+under its own dlpv21-* prefix at the end and closes its connection pools.
+Only synthetic values are used.
+
+Command budget with the defaults, counted on the in-process fake: about 17.7K
+commands, or 26.3K if the provider bills MULTI and EXEC, plus 220 PINGs.
+Every phase is bounded by call count, so this does not depend on round-trip
+time.
 """
 
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 import platform
 import random
@@ -31,7 +38,7 @@ from tst import live_redis
 
 # Round trips per call, read from the adapter code (not measured).
 EXPECTED_ROUND_TRIPS = {
-    "get_or_create hit": 1,
+    "get_or_create hit": 2,
     "new value in existing scope": 3,
     "first value in new scope": 5,
     "resolve": 1,
@@ -39,6 +46,7 @@ EXPECTED_ROUND_TRIPS = {
     "delete_scope": 2,
 }
 MAX_SAMPLES = 2_000
+MAX_CONTENDED_CALLS = 1_000
 TENANT = "tenant-live"
 
 
@@ -119,7 +127,7 @@ def measure(
     samples: int,
     warmup: int = 20,
     cold: int = 10,
-    contended_seconds: float = 10.0,
+    contended_calls: int = 50,
 ) -> dict[str, dict[str, float]]:
     """Collect the summary rows; make_store returns a new store on one shared prefix."""
     rows: dict[str, dict[str, float]] = {}
@@ -168,11 +176,12 @@ def measure(
             timed.append(_time(call))
         rows[name] = summarize(timed)
 
-    rows["contended get_or_create"] = _contended(make_store, contended_seconds)
+    rows["contended get_or_create"] = _contended(make_store, contended_calls)
     return rows
 
 
-def _contended(make_store: Callable[[], object], seconds: float) -> dict[str, float]:
+def _contended(make_store: Callable[[], object], calls: int) -> dict[str, float]:
+    """4 instances x 4 threads, each thread making exactly calls get_or_create calls."""
     stores = [make_store() for _ in range(4)]
     shared = TokenScope(tenant_id=TENANT, session_id="session-contended")
     samples: list[int] = []
@@ -184,8 +193,7 @@ def _contended(make_store: Callable[[], object], seconds: float) -> dict[str, fl
         mine = []
         try:
             barrier.wait()
-            stop = time.monotonic() + seconds
-            while time.monotonic() < stop:
+            for _ in range(calls):
                 value = _person(random.randrange(50))
                 mine.append(_time(lambda: store.get_or_create(shared, "EMAIL", value)))
         except TokenStoreError as error:
@@ -194,14 +202,16 @@ def _contended(make_store: Callable[[], object], seconds: float) -> dict[str, fl
             samples.extend(mine)
 
     threads = [threading.Thread(target=work, args=(store,)) for store in stores for _ in range(4)]
+    started = time.perf_counter()
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
+    elapsed = time.perf_counter() - started
     if errors:
         raise TokenStoreError(errors[0])
     stats = summarize(samples)
-    stats["throughput_ops_s"] = len(samples) / seconds if seconds > 0 else 0.0
+    stats["throughput_ops_s"] = len(samples) / elapsed if elapsed > 0 else 0.0
     return stats
 
 
@@ -210,30 +220,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--samples", type=int, default=200)
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--cold", type=int, default=10)
-    parser.add_argument("--contended-seconds", type=float, default=10.0)
+    parser.add_argument("--contended-calls", type=int, default=50, help="calls per contended thread (16 threads)")
     args = parser.parse_args(argv)
     if not (1 <= args.samples <= MAX_SAMPLES and 0 <= args.warmup <= MAX_SAMPLES and 1 <= args.cold <= 100):
         parser.error("samples 1-2000, warmup 0-2000, cold 1-100")
-    if not 0 < args.contended_seconds <= 60:
-        parser.error("contended-seconds must be in (0, 60]")
+    if not 1 <= args.contended_calls <= MAX_CONTENDED_CALLS:
+        parser.error(f"contended-calls must be 1-{MAX_CONTENDED_CALLS}")
+    previous = live_redis.quiet_redis_logs()
     try:
         if not live_redis.opted_in():
             raise live_redis.LiveRedisConfigError(live_redis.NOT_OPTED_IN)
         inspector = live_redis.inspect_client()
     except (live_redis.LiveRedisConfigError, live_redis.LiveRedisError, TokenStoreError) as error:
         print(str(error), file=sys.stderr)
+        logging.getLogger("redis").setLevel(previous)
         return 2
     prefix = live_redis.new_prefix()
     status = 0
+    stores = []
+
+    def make_store() -> object:
+        store = live_redis.make_live_store(prefix)
+        stores.append(store)
+        return store
+
     try:
-        first = live_redis.make_live_store(prefix)
+        first = make_store()
         rows = measure(
-            lambda: live_redis.make_live_store(prefix),
+            make_store,
             inspector.ping,
             samples=args.samples,
             warmup=args.warmup,
             cold=args.cold,
-            contended_seconds=args.contended_seconds,
+            contended_calls=args.contended_calls,
         )
         import redis
 
@@ -241,7 +260,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"python {platform.python_version()}, redis-py {redis.__version__}, protocol {_protocol(first)}")
         print(format_table(rows, rows["PING (baseline RTT)"]["p50"]))
         contended = rows["contended get_or_create"]
-        print(f"contended: 4 instances x 4 threads, {contended['throughput_ops_s']:.1f} ops/s (each instance's lock serializes its threads)")
+        print(
+            f"contended: 4 instances x 4 threads x {args.contended_calls} calls, "
+            f"{contended['throughput_ops_s']:.1f} ops/s (each instance's lock serializes its threads)"
+        )
     except (live_redis.LiveRedisError, TokenStoreError) as error:
         print(str(error), file=sys.stderr)
         status = 1
@@ -252,6 +274,12 @@ def main(argv: list[str] | None = None) -> int:
         except live_redis.LiveRedisError as error:
             print(f"{error} (prefix {prefix}; run python -m tst.live_redis sweep)", file=sys.stderr)
             status = 1
+        for client in [store._client for store in stores] + [inspector._client]:
+            try:
+                client.close()  # from_url clients own their pool, so this disconnects it
+            except Exception:
+                pass
+        logging.getLogger("redis").setLevel(previous)
     return status
 
 
