@@ -11,8 +11,9 @@ One workflow follows the PDF's three steps:
 3. the model asks for update_record; the agent checks and runs it and
    reports the status from the tool result, never from model text.
 
-The agent rejects unknown tools, arguments that break the tool schema and a
-call repeated within one workflow, all before running anything. The model and
+The agent rejects unknown tools, arguments that break the tool schema, a
+call repeated within one workflow and a tool-call id already used in the
+session, all before running anything or adding the call to history. The model and
 tool loop is bounded. Authorization (may this user change this record) is the
 HR system's job and is out of scope here, as are free-text concerns: V0 sends
 user text unscanned, so requests here avoid PII until the V1 detector
@@ -132,11 +133,16 @@ def _seed_records() -> dict[str, dict[str, Any]]:
 
 
 class FakeHRRepository:
-    """Deterministic in-memory HR records; updates are idempotent per operation."""
+    """Deterministic in-memory HR records; updates are idempotent per operation.
+
+    An operation id is bound to its arguments: a retry with the same id and
+    the same arguments returns the first result, while the same id with
+    different arguments returns {"status": "conflict"} and changes nothing.
+    """
 
     def __init__(self) -> None:
         self._records = _seed_records()
-        self._operations: dict[str, dict[str, Any]] = {}
+        self._operations: dict[str, tuple[str, dict[str, Any]]] = {}
         self.applied_updates = 0
 
     def lookup(self, employee_id: str) -> dict[str, Any] | None:
@@ -147,8 +153,12 @@ class FakeHRRepository:
         self, operation_id: str, employee_id: str, contact: Mapping[str, str]
     ) -> dict[str, Any]:
         """Apply once per operation_id; a retry returns the first result."""
+        request = json.dumps([employee_id, dict(contact)], sort_keys=True)
         if operation_id in self._operations:
-            return copy.deepcopy(self._operations[operation_id])
+            prior_request, result = self._operations[operation_id]
+            if prior_request != request:
+                return {"status": "conflict"}
+            return copy.deepcopy(result)
         record = self._records.get(employee_id)
         if record is None:
             result = {"status": "not_found"}
@@ -156,7 +166,7 @@ class FakeHRRepository:
             record["emergency_contact"] = {"name": contact["name"], "phone": contact["phone"]}
             self.applied_updates += 1
             result = {"status": "updated"}
-        self._operations[operation_id] = result
+        self._operations[operation_id] = (request, result)
         return copy.deepcopy(result)
 
 
@@ -198,6 +208,7 @@ class StandInAgent:
         self._max_model_calls = max_model_calls
         self._session_cleanup = session_cleanup
         self._history: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        self._call_ids: set[str] = set()
         self._closed = False
 
     def history(self) -> list[dict[str, Any]]:
@@ -215,14 +226,18 @@ class StandInAgent:
         for _ in range(self._max_model_calls):
             response = self._call_model()
             calls = response["tool_calls"]
+            checked = [_check_call(call) for call in calls]
+            ids = [call["id"] for call in calls]
+            if len(set(ids)) != len(ids) or self._call_ids.intersection(ids):
+                raise AgentError("repeated tool call id")
             message: dict[str, Any] = {"role": "assistant", "content": response["content"]}
             if calls:
                 message["tool_calls"] = calls
             self._history.append(message)
             if not calls:
                 return AgentResult("no_action", _MESSAGES["no_action"])
-            for call in calls:
-                name, arguments = _check_call(call)
+            self._call_ids.update(ids)
+            for call, (name, arguments) in zip(calls, checked):
                 signature = json.dumps([name, arguments], sort_keys=True)
                 if signature in seen:
                     raise AgentError("repeated tool call")
@@ -240,16 +255,21 @@ class StandInAgent:
         raise AgentError("step limit reached")
 
     def close(self) -> None:
-        """End the session: clear history and run the cleanup hook once."""
+        """End the session: run the cleanup hook, then clear history.
+
+        If the hook fails the session stays open, so close() can be retried;
+        after a successful close, further calls do nothing.
+        """
         if self._closed:
             return
-        self._closed = True
-        self._history.clear()
         if self._session_cleanup is not None:
             try:
                 self._session_cleanup()
             except Exception:
                 raise AgentError("session cleanup failed") from None
+        self._closed = True
+        self._history.clear()
+        self._call_ids.clear()
 
     def _call_model(self) -> dict[str, Any]:
         try:

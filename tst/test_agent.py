@@ -98,7 +98,7 @@ class _CountingModel:
 class _Stack:
     """The real gateway around a counting scripted model, for one tenant/session."""
 
-    def __init__(self, store, sink, repository, tenant="tenant-a", session="session-1", model=None, actor="E-1001"):
+    def __init__(self, store, sink, repository, tenant="tenant-a", session="session-1", model=None, actor="E-1001", cleanup=None):
         self.store = store
         self.sink = sink
         self.model = _CountingModel(model or scripted_model)
@@ -115,7 +115,7 @@ class _Stack:
         self.agent = StandInAgent(
             agent_model_call,
             FakeHRTools(repository, actor),
-            session_cleanup=lambda: store.delete_scope(self.scope),
+            session_cleanup=cleanup or (lambda: store.delete_scope(self.scope)),
         )
 
     def trace_text(self):
@@ -219,12 +219,63 @@ class GatewayIntegrationTest(unittest.TestCase):
         self.assertEqual(0, self.repository.applied_updates)
 
     def test_v0_free_text_remains_unprotected(self):
-        """Stage boundary: V0 does not scan user text (F1 is not met yet).
+        """Stage boundary: V0 does not scan user text, so F1 and AC7 are not met.
 
-        The V1 detector commit (PROP-06) must flip this test on purpose.
+        The raw name reaches the model, and also the trace, because call 2
+        has structured findings and its request trace carries the user text.
+        The V1 Presidio detector commit (PROP-06) must flip BOTH assertions.
         """
         self.stack.agent.run("Please make my manager Blake Sample my emergency contact.")
         self.assertIn("Blake Sample", self.stack.model.received[0])
+        self.assertIn("Blake Sample", self.stack.trace_text())
+
+    def test_reused_tool_call_id_is_rejected_and_session_recovers(self):
+        def reusing(messages, tools):
+            response = scripted_model(messages, tools)
+            for call in response["tool_calls"]:
+                call["id"] = f"fixed-{call['name']}"
+            return response
+
+        state = {"reuse": True}
+
+        def sometimes_reusing(messages, tools):
+            return reusing(messages, tools) if state["reuse"] else scripted_model(messages, tools)
+
+        stack = _Stack(self.store, self.sink, self.repository, model=sometimes_reusing)
+        self.assertEqual("updated", stack.agent.run(REQUEST).status)
+        length = len(stack.agent.history())
+        with self.assertRaises(AgentError) as caught:
+            stack.agent.run(REQUEST)
+        self.assertEqual("repeated tool call id", caught.exception.reason)
+        self.assertEqual(length + 1, len(stack.agent.history()))
+        self.assertEqual(1, self.repository.applied_updates)
+        state["reuse"] = False
+        self.assertEqual("updated", stack.agent.run(REQUEST).status)
+        self.assertEqual(2, self.repository.applied_updates)
+
+    def test_failed_cleanup_can_be_retried(self):
+        attempts = []
+        scope = TokenScope(tenant_id="tenant-a", session_id="session-1")
+
+        def flaky_cleanup():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("store unavailable")
+            self.store.delete_scope(scope)
+
+        stack = _Stack(self.store, self.sink, self.repository, cleanup=flaky_cleanup)
+        stack.agent.run(REQUEST)
+        token = find_tokens(stack.model.received[1])[0]
+        with self.assertRaises(AgentError) as caught:
+            stack.agent.close()
+        self.assertEqual("session cleanup failed", caught.exception.reason)
+        self.assertIsNotNone(self.store.resolve(scope, token))
+        self.assertNotEqual([], stack.agent.history())
+        stack.agent.close()
+        self.assertIsNone(self.store.resolve(scope, token))
+        stack.agent.close()
+        self.assertEqual(2, len(attempts))
+        self.assertEqual([], stack.agent.history())
 
 
 class AgentBehaviourTest(unittest.TestCase):
@@ -266,6 +317,38 @@ class AgentBehaviourTest(unittest.TestCase):
 
         result = self.agent(wrong_id_model).run(REQUEST)
         self.assertEqual(("not_found", "Employee record not found."), (result.status, result.message))
+
+    def test_reused_tool_call_id_never_reports_false_success(self):
+        contacts = iter([("First Person", "+1-555-0701"), ("Second Person", "+1-555-0702")])
+
+        def reusing(messages, tools):
+            response = scripted_model(messages, tools)
+            for call in response["tool_calls"]:
+                call["id"] = f"fixed-{call['name']}"
+                if call["name"] == "update_record":
+                    name, phone = next(contacts)
+                    call["arguments"]["emergency_contact"] = {"name": name, "phone": phone}
+            return response
+
+        agent = self.agent(reusing)
+        self.assertEqual("updated", agent.run(REQUEST).status)
+        self.assert_agent_error(lambda: agent.run(REQUEST), "repeated tool call id")
+        self.assertEqual("First Person", self.repository.lookup("E-1001")["emergency_contact"]["name"])
+        self.assertEqual(1, self.repository.applied_updates)
+
+    def test_duplicate_ids_in_one_response_are_rejected(self):
+        call = {"id": "dup", "name": "lookup_employee", "arguments": {"employee_ref": "self"}}
+        agent = self.agent(lambda m, t: {"content": None, "tool_calls": [call, call]})
+        self.assert_agent_error(lambda: agent.run(REQUEST), "repeated tool call id")
+        self.assertEqual(["system", "user"], [m["role"] for m in agent.history()])
+
+    def test_conflicting_retry_status_is_failure(self):
+        class ConflictRepository(FakeHRRepository):
+            def update_emergency_contact(self, operation_id, employee_id, contact):
+                return {"status": "conflict"}
+
+        result = StandInAgent(scripted_model, FakeHRTools(ConflictRepository(), "E-1001")).run(REQUEST)
+        self.assertEqual(("failed", "Update failed."), (result.status, result.message))
 
     def test_unexpected_tool_status_is_reported_as_failure(self):
         class OddRepository(FakeHRRepository):
@@ -360,10 +443,25 @@ class RepositoryTest(unittest.TestCase):
         tools = FakeHRTools(repository, "E-1001")
         arguments = {"employee_id": "E-1001", "emergency_contact": {"name": "New Person", "phone": "+1-555-0999"}}
         first = tools.execute("op-1", "update_record", arguments)
-        retry = tools.execute("op-1", "update_record", {**arguments, "emergency_contact": {"name": "Other", "phone": "1"}})
+        retry = tools.execute("op-1", "update_record", json.loads(json.dumps(arguments)))
+        self.assertEqual({"status": "updated"}, first)
         self.assertEqual(first, retry)
         self.assertEqual(1, repository.applied_updates)
+
+    def test_reused_operation_id_with_other_arguments_is_a_conflict(self):
+        repository = FakeHRRepository()
+        tools = FakeHRTools(repository, "E-1001")
+        arguments = {"employee_id": "E-1001", "emergency_contact": {"name": "New Person", "phone": "+1-555-0999"}}
+        tools.execute("op-1", "update_record", arguments)
+        for other in (
+            {**arguments, "emergency_contact": {"name": "Other", "phone": "1"}},
+            {**arguments, "employee_id": "E-3003"},
+        ):
+            with self.subTest(other=other):
+                self.assertEqual({"status": "conflict"}, tools.execute("op-1", "update_record", other))
+        self.assertEqual(1, repository.applied_updates)
         self.assertEqual("New Person", repository.lookup("E-1001")["emergency_contact"]["name"])
+        self.assertEqual("Finley Stand", repository.lookup("E-3003")["emergency_contact"]["name"])
         tools.execute("op-2", "update_record", arguments)
         self.assertEqual(2, repository.applied_updates)
 
