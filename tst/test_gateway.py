@@ -1,11 +1,19 @@
 import copy
+import importlib.util
 import json
+import logging
+import os
+import re
+import socket
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from dlp_gateway.contracts import to_plain
+from dlp_gateway.detector import CompositeDetector, ContactNameDetector, DetectionResult, PatternDetector, PresidioDetector
 from dlp_gateway.gateway import GatewayError, gateway
 from dlp_gateway.policy import FieldPolicy, ToolContract
-from dlp_gateway.store import InMemoryTokenStore, TokenScope, find_tokens
+from dlp_gateway.store import TOKEN_PATTERN, InMemoryTokenStore, TokenScope, find_tokens
 from dlp_gateway.trace import InMemoryTraceSink
 
 NAME = "Alice Canaryname"
@@ -123,6 +131,10 @@ class _SpyStore:
     def delete_scope(self, scope):
         self.inner.delete_scope(scope)
 
+    def known_values(self, scope):
+        self.events.append("store.known_values")
+        return self.inner.known_values(scope)
+
 
 class _SpySink(InMemoryTraceSink):
     def __init__(self, events, fail_on=None):
@@ -173,8 +185,10 @@ class _GatewayTestCase(unittest.TestCase):
         self.store = InMemoryTokenStore(tag_factory=iter(["AAAAAA", "BBBBBB", "CCCCCC"]).__next__)
         self.sink = InMemoryTraceSink()
 
-    def wrap(self, model, store=None, sink=None, policy=None):
-        return gateway(model, policy or self.policy, store or self.store, sink or self.sink)
+    def wrap(self, model, store=None, sink=None, policy=None, detector=None):
+        if detector is None:
+            return gateway(model, policy or self.policy, store or self.store, sink or self.sink)
+        return gateway(model, policy or self.policy, store or self.store, sink or self.sink, detector=detector)
 
     def assert_gateway_error(self, call, reason):
         with self.assertRaises(GatewayError) as caught:
@@ -506,10 +520,10 @@ class ToolsIsolationTest(_GatewayTestCase):
 
 class FreeTextLimitationTest(_GatewayTestCase):
     def test_v0_free_text_is_not_detected(self):
-        """Pins the V0 gap: free text is not scanned, so F1 and AC7 are not met.
+        """Stage boundary: WITHOUT a detector (V0 mode) free text is not scanned.
 
-        The V1 Presidio Detector must protect system, user and
-        assistant text; that commit has to flip this test on purpose.
+        F1 and AC7 hold only when gateway(..., detector=...) is used; see
+        FreeTextGatewayTest for the flipped V1 behaviour.
         """
         model = _FakeModel(lambda m: {"content": "ok"})
         self.wrap(model)([{"role": "user", "content": f"My name is {NAME}"}], TOOLS, CTX)
@@ -518,6 +532,494 @@ class FreeTextLimitationTest(_GatewayTestCase):
         model = _FakeModel(lambda m: {"content": "ok"})
         self.wrap(model)(history, TOOLS, CTX)
         self.assertIn(NAME, self.trace_text())
+
+
+_PAIR = re.compile(r"\b[A-Z][a-z]+ [A-Z][a-z]+(?:-[A-Z][a-z]+)?\b")
+
+
+class _FakeNer:
+    """Presidio-compatible analyzer: capitalized word pairs are PERSON."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def analyze(self, text, language, entities, score_threshold):
+        self.calls += 1
+        return [SimpleNamespace(entity_type="PERSON", start=m.start(), end=m.end(), score=0.85) for m in _PAIR.finditer(text)]
+
+
+def _v1_detector():
+    return CompositeDetector(PatternDetector(), PresidioDetector(_FakeNer()))
+
+
+F1_TEXT = f"Please set {NAME} as my emergency contact; reach them at {EMAIL}, {PHONE}, employee E-1001."
+
+
+class FreeTextGatewayTest(_GatewayTestCase):
+    def test_free_text_in_every_role_is_protected_before_model_and_trace(self):
+        history = [
+            {"role": "system", "content": f"Escalate to {NAME} if needed."},
+            {"role": "user", "content": F1_TEXT},
+            {"role": "assistant", "content": f"I will look up {NAME}.", "tool_calls": [{"id": "c1", "name": "lookup_employee", "arguments": {"employee_ref": "me"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": _record()},
+        ]
+        model = _FakeModel(lambda m: {"content": "ok", "tool_calls": []})
+        self.wrap(model, detector=_v1_detector())(history, TOOLS, CTX)
+        seen = model.received[0][0]
+        for raw in (*CANARIES, "E-1001"):
+            self.assertNotIn(raw, seen)
+            self.assertNotIn(raw, self.trace_text())
+        sent = json.loads(seen)
+        self.assertEqual(
+            "Please set [NAME_1_AAAAAA] as my emergency contact; reach them at [EMAIL_1_AAAAAA], [PHONE_1_AAAAAA], employee [SYS_ID_1_AAAAAA].",
+            sent[1]["content"],
+        )
+        self.assertEqual("Escalate to [NAME_1_AAAAAA] if needed.", sent[0]["content"])
+        self.assertEqual("I will look up [NAME_1_AAAAAA].", sent[2]["content"])
+        self.assertEqual("[NAME_1_AAAAAA]", sent[3]["content"]["name"])
+        (request,) = self.sink.events()
+        self.assertEqual({"EMAIL": 2, "NAME": 4, "PHONE": 2, "SYS_ID": 2}, dict(request.category_counts))
+
+    def test_plain_text_tool_result_is_protected_and_json_like_text_still_fails_closed(self):
+        history = _history(record=f"Error: no record for {NAME} ({EMAIL})")
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model, detector=_v1_detector())(history, TOOLS, CTX)
+        sent = json.loads(model.received[0][0])
+        self.assertEqual("Error: no record for [NAME_1_AAAAAA] ([EMAIL_1_AAAAAA])", sent[3]["content"])
+        bad = _history(record='{"name": "' + NAME)
+        self.assert_gateway_error(lambda: self.wrap(_FakeModel(lambda m: {"content": "ok"}), detector=_v1_detector())(bad, TOOLS, CTX), "unstructured tool result")
+
+    def test_existing_placeholders_and_no_pii_text_are_unchanged(self):
+        history = [
+            {"role": "user", "content": "How many open tickets are there?"},
+            {"role": "assistant", "content": "Updating the record for [NAME_1_ZZZZZZ]."},
+        ]
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model, detector=_v1_detector())(history, TOOLS, CTX)
+        self.assertEqual(history, json.loads(model.received[0][0]))
+
+    def test_no_pii_call_stays_unchanged_and_untraced_with_detector(self):
+        history = [{"role": "user", "content": "How many open tickets are there?"}]
+        model = _FakeModel(lambda m: {"content": "There are 3.", "tool_calls": []})
+        result = self.wrap(model, detector=_v1_detector())(history, TOOLS, CTX)
+        self.assertEqual(json.dumps(history), model.received[0][0])
+        self.assertEqual({"content": "There are 3.", "tool_calls": []}, result)
+        self.assertEqual((), self.sink.events())
+
+    def test_tokens_are_stable_across_turns_and_isolated_per_scope(self):
+        first = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(first, detector=_v1_detector())([{"role": "user", "content": F1_TEXT}], TOOLS, CTX)
+        again = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(again, detector=_v1_detector())([{"role": "user", "content": F1_TEXT}], TOOLS, {**CTX, "run_id": "run-2"})
+        self.assertEqual(json.loads(first.received[0][0]), json.loads(again.received[0][0]))
+        other = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(other, detector=_v1_detector())([{"role": "user", "content": F1_TEXT}], TOOLS, {**CTX, "tenant_id": "tenant-other"})
+        self.assertNotEqual(set(find_tokens(first.received[0][0])), set(find_tokens(other.received[0][0])))
+
+    def test_model_tool_call_with_free_text_tokens_rehydrates(self):
+        def respond(messages):
+            text = messages[-1]["content"]
+            name = next(t for t in find_tokens(text) if t.startswith("[NAME_"))
+            phone = next(t for t in find_tokens(text) if t.startswith("[PHONE_"))
+            sys_id = next(t for t in find_tokens(text) if t.startswith("[SYS_ID_"))
+            return {"content": None, "tool_calls": [{"id": "u1", "name": "update_record", "arguments": {"employee_id": sys_id, "emergency_contact": {"name": name, "phone": phone}}}]}
+
+        result = self.wrap(_FakeModel(respond), detector=_v1_detector())([{"role": "user", "content": F1_TEXT}], TOOLS, CTX)
+        self.assertEqual({"employee_id": "E-1001", "emergency_contact": {"name": NAME, "phone": PHONE}}, result["tool_calls"][0]["arguments"])
+        for raw in (NAME, PHONE, "E-1001"):
+            self.assertNotIn(raw, self.trace_text())
+
+    def test_detector_failures_fail_closed_before_model_trace_and_store(self):
+        class Raising:
+            def detect(self, text):
+                raise RuntimeError(f"boom {text}")
+
+        class WrongLength:
+            def detect(self, text):
+                return DetectionResult(text_length=len(text) + 3)
+
+        for detector, reason in (
+            (Raising(), "free-text protection failed: detector failure"),
+            (WrongLength(), "free-text protection failed: malformed detection"),
+        ):
+            with self.subTest(reason=reason):
+                events = _Events()
+                model = _FakeModel(lambda m: self.fail("model must not be called"))
+                wrapped = self.wrap(model, store=_SpyStore(events), sink=_SpySink(events), detector=detector)
+                self.assert_gateway_error(lambda: wrapped(_history() + [{"role": "user", "content": F1_TEXT}], TOOLS, CTX), reason)
+                self.assertEqual([], [e for e in events if e != "store.known_values"])
+
+    def test_detection_runs_before_any_token_is_minted(self):
+        events = _Events()
+        ner = _FakeNer()
+
+        class CountingDetector:
+            def detect(self, text):
+                events.append("detect")
+                return CompositeDetector(PatternDetector(), PresidioDetector(ner)).detect(text)
+
+        wrapped = self.wrap(_FakeModel(lambda m: {"content": "ok"}, events), store=_SpyStore(events), sink=_SpySink(events), detector=CountingDetector())
+        wrapped(_history() + [{"role": "user", "content": F1_TEXT}], TOOLS, CTX)
+        last_detect = max(i for i, e in enumerate(events) if e == "detect")
+        self.assertLess(last_detect, events.index("store.get_or_create"))
+        self.assertEqual(3, events.count("detect"))
+
+    def test_inputs_and_tools_are_not_mutated(self):
+        history = [{"role": "user", "content": F1_TEXT}]
+        tools = copy.deepcopy(TOOLS)
+        before = (copy.deepcopy(history), copy.deepcopy(tools))
+        self.wrap(_FakeModel(lambda m: {"content": "ok"}), detector=_v1_detector())(history, tools, CTX)
+        self.assertEqual(before, (history, tools))
+
+    def test_known_values_are_caught_when_the_detector_misses_them(self):
+        class MissesEverything:
+            def detect(self, text):
+                return DetectionResult(len(text))
+
+        first = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(first, detector=MissesEverything())(_history(), TOOLS, CTX)
+        later = [
+            {"role": "user", "content": f"Is {NAME} still on file? Mail {EMAIL}."},
+            {"role": "assistant", "content": f"{NAME} is on file."},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c9", "name": "get_status", "arguments": {"scope": "open"}}]},
+            {"role": "tool", "tool_call_id": "c9", "content": f"Employee {NAME} not found."},
+        ]
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model, detector=MissesEverything())(later, TOOLS, {**CTX, "run_id": "run-2"})
+        seen = model.received[0][0]
+        self.assertNotIn(NAME, seen)
+        self.assertNotIn(EMAIL, seen)
+        self.assertNotIn(NAME, self.trace_text())
+        sent = json.loads(seen)
+        self.assertEqual("Is [NAME_1_AAAAAA] still on file? Mail [EMAIL_1_AAAAAA].", sent[0]["content"])
+        self.assertEqual("[NAME_1_AAAAAA] is on file.", sent[1]["content"])
+        self.assertEqual("Employee [NAME_1_AAAAAA] not found.", sent[3]["content"])
+
+    def test_values_tokenized_in_the_same_call_are_known_to_free_text(self):
+        class MissesEverything:
+            def detect(self, text):
+                return DetectionResult(len(text))
+
+        history = _history() + [{"role": "user", "content": f"Is {NAME} the right person?"}]
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model, detector=MissesEverything())(history, TOOLS, CTX)
+        sent = json.loads(model.received[0][0])
+        self.assertEqual(sent[3]["content"]["name"], "[NAME_1_AAAAAA]")
+        self.assertEqual("Is [NAME_1_AAAAAA] the right person?", sent[4]["content"])
+
+    def test_known_values_never_cross_tenants(self):
+        class MissesEverything:
+            def detect(self, text):
+                return DetectionResult(len(text))
+
+        self.wrap(_FakeModel(lambda m: {"content": "ok"}), detector=MissesEverything())(_history(), TOOLS, CTX)
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model, detector=MissesEverything())([{"role": "user", "content": f"Who is {NAME}?"}], TOOLS, {**CTX, "tenant_id": "tenant-other"})
+        self.assertIn(NAME, model.received[0][0])
+
+    def test_first_mention_contact_names_are_protected_across_turns(self):
+        class MissesNames:
+            def analyze(self, text, language, entities, score_threshold):
+                return []
+
+        detector = CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector(MissesNames()))
+        pdf_text = "Add a contact with new person for Quinlan Vexmoor as emergency contact"
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model, detector=detector)([{"role": "user", "content": pdf_text}], TOOLS, CTX)
+        sent = json.loads(model.received[0][0])[0]["content"]
+        self.assertRegex(sent, r"^Add a contact with new person for \[NAME_1_\w{6}\] as emergency contact$")
+        token = find_tokens(sent)[0]
+        later = [
+            {"role": "user", "content": pdf_text},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "Did Quinlan Vexmoor get notified? Also please make Avery Example my emergency contact."},
+        ]
+        model2 = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model2, detector=detector)(later, TOOLS, {**CTX, "run_id": "run-2"})
+        seen = model2.received[0][0]
+        for raw in ("Quinlan Vexmoor", "Avery Example"):
+            self.assertNotIn(raw, seen)
+            self.assertNotIn(raw, self.trace_text())
+        sent = json.loads(seen)
+        self.assertIn(token, sent[0]["content"])
+        self.assertTrue(sent[2]["content"].startswith(f"Did {token} get notified?"))
+        unchanged = _FakeModel(lambda m: {"content": "ok"})
+        before = len(self.sink.events())
+        self.wrap(unchanged, detector=detector)([{"role": "user", "content": "Please make my manager my emergency contact."}], TOOLS, {**CTX, "session_id": "session-9"})
+        self.assertEqual('[{"role": "user", "content": "Please make my manager my emergency contact."}]', unchanged.received[0][0])
+        self.assertEqual(before, len(self.sink.events()))
+
+    def test_invalid_detector_is_a_configuration_error(self):
+        self.assert_gateway_error(lambda: self.wrap(_FakeModel(lambda m: {}), detector=object()), "invalid gateway configuration")
+        with self.assertRaises(TypeError):
+            gateway(_FakeModel(lambda m: {}), self.policy, self.store, self.sink, _v1_detector())
+
+
+class _V0Store:
+    """A custom store written to V0's interface: no known_values."""
+
+    def __init__(self, events):
+        self.inner = InMemoryTokenStore(tag_factory=iter(["AAAAAA"]).__next__)
+        self.events = events
+
+    def get_or_create(self, scope, category, value):
+        self.events.append("store.get_or_create")
+        return self.inner.get_or_create(scope, category, value)
+
+    def resolve(self, scope, token):
+        self.events.append("store.resolve")
+        return self.inner.resolve(scope, token)
+
+    def delete_scope(self, scope):
+        self.inner.delete_scope(scope)
+
+
+class StoreCompatibilityTest(_GatewayTestCase):
+    def test_v0_store_works_without_a_detector(self):
+        events = _Events()
+        model = _FakeModel(_update_from_tokens)
+        result = self.wrap(model, store=_V0Store(events))(_history(), TOOLS, CTX)
+        seen = model.received[0][0]
+        for canary in CANARIES:
+            self.assertNotIn(canary, seen)
+            self.assertNotIn(canary, self.trace_text())
+        self.assertIn("[NAME_1_AAAAAA]", seen)
+        arguments = result["tool_calls"][0]["arguments"]
+        self.assertEqual(NAME, arguments["emergency_contact"]["name"])
+        self.assertIn("store.resolve", events)
+
+    def test_detector_mode_without_known_values_fails_closed(self):
+        events = _Events()
+        model = _FakeModel(lambda m: {"content": "ok"}, events)
+        sink = _SpySink(events)
+        self.assert_gateway_error(
+            lambda: self.wrap(model, store=_V0Store(events), sink=sink, detector=_v1_detector()),
+            "invalid gateway configuration",
+        )
+        self.assertEqual([], list(events))
+        self.assertEqual([], model.received)
+        self.assertEqual((), sink.events())
+
+
+ACCEPTANCE_POLICY = os.path.join(os.path.dirname(__file__), "acceptance_policy.json")
+CONTACT_TEXT = "Update my contact: avery.example@hr.test, phone +1-555-0177, SSN 000-00-1001, id E-1001."
+CONTACT_SENT = re.compile(
+    r"^Update my contact: \[EMAIL_1_\w{6}\], phone \[PHONE_\d_\w{6}\], SSN \[GOV_ID_1_\w{6}\], id \[SYS_ID_\d_\w{6}\]\.$"
+)
+CONTACT_FRAGMENTS = ("avery", "example", "hr.test", "555", "0177", "000-00", "1001")
+
+
+def _acceptance_policy():
+    with open(ACCEPTANCE_POLICY, encoding="utf-8") as handle:
+        config = json.load(handle)
+    return FieldPolicy.from_config(config["policy"], ToolContract.from_config(config["contract"]))
+
+
+def _assert_contact_whole(case, seen, trace):
+    case.assertRegex(json.loads(seen)[0]["content"], CONTACT_SENT)
+    for raw in CONTACT_FRAGMENTS:
+        case.assertNotIn(raw, seen)
+        case.assertNotIn(raw, trace)
+
+
+def _lookup(call_id, record):
+    return [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "name": "lookup_employee", "arguments": {"employee_ref": "me"}}]},
+        {"role": "tool", "tool_call_id": call_id, "content": record},
+    ]
+
+
+PADDED_TEXTS = (
+    ("Blake Sample is not responding.", "{token} is not responding."),
+    ("Blake Sample", "{token}"),
+    ("Is it Blake Sample?", "Is it {token}?"),
+    ("(Blake Sample), please call.", "({token}), please call."),
+    ("Employee Blake Sample not found.", "Employee {token} not found."),
+    ("Please make Blake Sample my emergency contact.", "Please make {token} my emergency contact."),
+)
+PADDED_VALUES = (" Blake Sample ", "\tBlake Sample\n", "\u00a0Blake Sample\u3000", "\u200bBlake Sample\ufeff", "\u2003 Blake Sample\u2009")
+
+
+def _send(case, history, store, detector, run_id="run-1", respond=None):
+    model = _FakeModel(respond or (lambda m: {"content": "ok", "tool_calls": []}))
+    sink = InMemoryTraceSink()
+    result = case.wrap(model, store=store, sink=sink, policy=_acceptance_policy(), detector=detector)(history, TOOLS, {**CTX, "run_id": run_id})
+    return json.loads(model.received[0][0]), case.trace_text(sink), result
+
+
+def _assert_padded_value_swept(case, detector):
+    """A padded structured name protects the unpadded phrase in later free
+    text, keeps the surrounding text exactly, and keeps its own exact token."""
+    scope = TokenScope(TENANT, SESSION)
+    for padded in PADDED_VALUES:
+        for text, expected in PADDED_TEXTS:
+            for same_call in (True, False):
+                with case.subTest(padded=padded, text=text, same_call=same_call):
+                    store = InMemoryTokenStore()
+                    lookup = _lookup("c1", {"name": padded, "status": "Active"})
+                    if same_call:
+                        sent, trace, _ = _send(case, [{"role": "user", "content": text}] + lookup, store, detector)
+                        structured = sent[2]["content"]["name"]
+                    else:
+                        first, _, _ = _send(case, [{"role": "user", "content": "hi"}] + lookup, store, detector)
+                        structured = first[2]["content"]["name"]
+                        sent, trace, _ = _send(case, [{"role": "user", "content": text}], store, detector, run_id="run-2")
+                    content = sent[0]["content"]
+                    tokens = find_tokens(content)
+                    case.assertEqual(1, len(tokens), content)
+                    case.assertEqual(expected.format(token=tokens[0]), content)
+                    case.assertNotEqual(structured, tokens[0])
+                    case.assertEqual(padded, store.resolve(scope, structured))
+                    case.assertEqual("Blake Sample", store.resolve(scope, tokens[0]))
+                    for raw in ("Blake", "Sample"):
+                        case.assertNotIn(raw, json.dumps(sent, ensure_ascii=False))
+                        case.assertNotIn(raw, trace)
+
+
+class KnownValueRegressionTest(_GatewayTestCase):
+    """Short, punctuation-only or blank tokenized values never split detected
+    values or existing placeholders, in the same call or a later turn."""
+
+    def setUp(self):
+        super().setUp()
+        self.policy = _acceptance_policy()
+
+    def detector(self):
+        return CompositeDetector(PatternDetector(), ContactNameDetector())
+
+    def send(self, history, store=None, sink=None, run_id="run-1", detector=None):
+        model = _FakeModel(lambda m: {"content": "ok", "tool_calls": []})
+        self.wrap(model, store=store, sink=sink, detector=detector or self.detector())(history, TOOLS, {**CTX, "run_id": run_id})
+        return model.received[0][0]
+
+    def test_short_and_punctuation_tool_values_do_not_split_contact_values(self):
+        for record in (None, {"phone": "-", "status": "Active"}, {"phone": ".", "status": "Active"}, {"employee_id": "1001", "status": "Active"}):
+            with self.subTest(record=record):
+                store, sink = InMemoryTokenStore(), InMemoryTraceSink()
+                history = [{"role": "user", "content": CONTACT_TEXT}] + ([] if record is None else _lookup("c1", record))
+                seen = self.send(history, store, sink)
+                _assert_contact_whole(self, seen, self.trace_text(sink))
+
+    def test_short_and_punctuation_values_from_earlier_turns_do_not_split_contact_values(self):
+        store, sink = InMemoryTokenStore(), InMemoryTraceSink()
+        self.send(_lookup("c1", {"phone": "-", "employee_id": "1001", "manager": {"phone": "."}}), store, sink)
+        seen = self.send([{"role": "user", "content": CONTACT_TEXT}], store, sink, run_id="run-2")
+        _assert_contact_whole(self, seen, self.trace_text(sink))
+
+    def test_blank_tool_value_keeps_free_text_spaces(self):
+        text = "Please make my manager my emergency contact."
+        seen = self.send([{"role": "user", "content": text}] + _lookup("c1", {"name": " ", "status": "Active"}))
+        self.assertEqual(text, json.loads(seen)[0]["content"])
+
+    def test_blank_tool_value_keeps_existing_placeholders_across_turns(self):
+        store = InMemoryTokenStore()
+        first = self.send([{"role": "user", "content": "hi"}] + _lookup("c1", {"name": "Blake Sample", "status": "Active"}), store)
+        token = json.loads(first)[2]["content"]["name"]
+        self.assertRegex(token, r"^\[NAME_1_\w{6}\]$")
+        history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": f"Set {token} as contact"}]
+        seen = self.send(history + _lookup("c2", {"name": " ", "status": "Active"}), store, run_id="run-2")
+        self.assertEqual(f"Set {token} as contact", json.loads(seen)[1]["content"])
+        scope = TokenScope(TENANT, SESSION)
+        self.assertEqual([("NAME", " "), ("NAME", "Blake Sample")], sorted(store.known_values(scope)))
+        self.assertEqual("Blake Sample", store.resolve(scope, token))
+
+    def test_padded_tool_value_protects_unpadded_phrase_in_free_text(self):
+        _assert_padded_value_swept(self, PatternDetector())
+
+    def test_padded_tool_value_and_its_free_text_match_rehydrate_to_their_own_text(self):
+        store = InMemoryTokenStore()
+        first, _, _ = _send(self, [{"role": "user", "content": "hi"}] + _lookup("c1", {"name": " Blake Sample ", "status": "Active"}), store, PatternDetector())
+        structured = first[2]["content"]["name"]
+        history = [{"role": "user", "content": "Please make Blake Sample my emergency contact."}]
+        sent, _, _ = _send(self, history, store, PatternDetector(), run_id="run-2")
+        typed = find_tokens(sent[0]["content"])[0]
+        for token, value in ((structured, " Blake Sample "), (typed, "Blake Sample")):
+            with self.subTest(token=token):
+                call = {"id": "c2", "name": "update_record", "arguments": {"emergency_contact": {"name": token}}}
+                _, _, result = _send(self, history, store, PatternDetector(), run_id="run-3", respond=lambda m, call=call: {"content": "Updating.", "tool_calls": [call]})
+                self.assertEqual(value, result["tool_calls"][0]["arguments"]["emergency_contact"]["name"])
+
+
+@unittest.skipUnless(importlib.util.find_spec("presidio_analyzer"), "presidio-analyzer not installed")
+class RealPresidioGatewaySmokeTest(_GatewayTestCase):
+    """F1 canary with the real local engine: an unseen capitalized name plus
+    pattern-detected synthetic contacts. Network is blocked and DEBUG logs are
+    captured; no raw value may reach the model, the trace or the logs."""
+
+    def test_f1_canary_end_to_end(self):
+        name, email, phone = "Zyx Quorvath", "zyx.quorvath@hr.test", "+1-555-0142"
+        text = f"Please set {name} as my emergency contact, reach them at {email} or {phone} (employee E-1001)."
+        captured = []
+
+        class Capture(logging.Handler):
+            def emit(self, record):
+                captured.append(record.getMessage())
+
+        def blocked(sock, address):
+            raise OSError("network blocked")
+
+        root = logging.getLogger()
+        handler, level = Capture(level=logging.DEBUG), root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        try:
+            with mock.patch.object(socket.socket, "connect", blocked):
+                detector = CompositeDetector(PatternDetector(), PresidioDetector.from_spacy_model())
+                model = _FakeModel(lambda m: {"content": "ok"})
+                self.wrap(model, detector=detector)([{"role": "user", "content": text}], TOOLS, CTX)
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(level)
+        seen = model.received[0][0]
+        for raw in (name, "Quorvath", email, phone, "E-1001"):
+            self.assertNotIn(raw, seen)
+            self.assertNotIn(raw, self.trace_text())
+            self.assertNotIn(raw, "\n".join(captured))
+        for kept in ("Please set", "as my emergency contact", "reach them at", "employee"):
+            self.assertIn(kept, seen)
+        categories = {TOKEN_PATTERN.fullmatch(t).group("category") for t in find_tokens(seen)}
+        self.assertEqual({"NAME", "EMAIL", "PHONE", "SYS_ID"}, categories)
+
+    def test_pdf_f1_frame_first_mention_with_real_presidio(self):
+        detector = CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector.from_spacy_model())
+        for text, name in (
+            ("Add a contact with new person for Blake Sample as emergency contact", "Blake Sample"),
+            ("Please make Avery Example my emergency contact.", "Avery Example"),
+        ):
+            with self.subTest(text=text):
+                model = _FakeModel(lambda m: {"content": "ok"})
+                self.wrap(model, detector=detector)([{"role": "user", "content": text}], TOOLS, {**CTX, "session_id": "s-" + name.split()[0].lower()})
+                self.assertNotIn(name, model.received[0][0])
+                self.assertNotIn(name, self.trace_text())
+                self.assertIn("emergency contact", model.received[0][0])
+
+    def test_known_value_missed_by_presidio_is_reused(self):
+        detector = CompositeDetector(PatternDetector(), PresidioDetector.from_spacy_model())
+        wrapped = self.wrap(_FakeModel(lambda m: {"content": "ok"}), detector=detector)
+        record = {**_record(), "name": "Blake Sample"}
+        wrapped(_history(record=record), TOOLS, CTX)
+        model = _FakeModel(lambda m: {"content": "ok"})
+        later = [
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c9", "name": "get_status", "arguments": {"scope": "open"}}]},
+            {"role": "tool", "tool_call_id": "c9", "content": "Employee Blake Sample not found."},
+            {"role": "user", "content": "Make Alice Jones and Blake Sample contacts."},
+        ]
+        self.wrap(model, detector=detector)(later, TOOLS, {**CTX, "run_id": "run-2"})
+        self.assertNotIn("Blake Sample", model.received[0][0])
+        self.assertNotIn("Blake Sample", self.trace_text())
+
+    def test_short_and_punctuation_values_do_not_split_contact_values_real_presidio(self):
+        detector = CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector.from_spacy_model())
+        for record in ({"phone": "-", "status": "Active"}, {"phone": ".", "status": "Active"}, {"employee_id": "1001", "status": "Active"}):
+            with self.subTest(record=record):
+                store, sink = InMemoryTokenStore(), InMemoryTraceSink()
+                model = _FakeModel(lambda m: {"content": "ok", "tool_calls": []})
+                wrapped = self.wrap(model, store=store, sink=sink, policy=_acceptance_policy(), detector=detector)
+                wrapped([{"role": "user", "content": CONTACT_TEXT}] + _lookup("c1", record), TOOLS, CTX)
+                _assert_contact_whole(self, model.received[0][0], self.trace_text(sink))
+
+    def test_padded_tool_value_protects_unpadded_phrase_real_presidio(self):
+        _assert_padded_value_swept(self, CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector.from_spacy_model()))
 
 
 class FailClosedTest(_GatewayTestCase):

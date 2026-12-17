@@ -25,6 +25,7 @@ from dlp_gateway.contracts import GatewayContext
 
 __all__ = [
     "InMemoryTokenStore",
+    "KnownValueTokenStore",
     "TOKEN_PATTERN",
     "TokenScope",
     "TokenStore",
@@ -98,6 +99,23 @@ class TokenStore(Protocol):
         ...
 
 
+@runtime_checkable
+class KnownValueTokenStore(TokenStore, Protocol):
+    """A TokenStore that can also list its scope's values; free text needs it.
+
+    The gateway requires this only when a detector is given. Without one, any
+    TokenStore (the V0 interface) is accepted.
+    """
+
+    def known_values(self, scope: TokenScope) -> tuple[tuple[str, str], ...]:
+        """Return (category, value) pairs already tokenized in this scope only.
+
+        A read-only snapshot in a stable order, used to find those exact values
+        again in free text; it never includes tokens or other scopes' values.
+        """
+        ...
+
+
 def _random_tag() -> str:
     return "".join(secrets.choice(_TAG_ALPHABET) for _ in range(TAG_LENGTH))
 
@@ -160,6 +178,12 @@ class InMemoryTokenStore:
         _check_scope(scope)
         with self._lock:
             self._scopes.pop(scope, None)
+
+    def known_values(self, scope: TokenScope) -> tuple[tuple[str, str], ...]:
+        _check_scope(scope)
+        with self._lock:
+            state = self._scopes.get(scope)
+            return () if state is None else tuple(sorted(state.token_by_value))
 
     def _new_tag(self, scope: TokenScope) -> str:
         # Caller holds self._lock.

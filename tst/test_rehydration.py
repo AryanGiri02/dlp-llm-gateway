@@ -347,6 +347,9 @@ class _SpyStore:
     def delete_scope(self, scope):
         pass
 
+    def known_values(self, scope):
+        return ()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -133,6 +133,9 @@ class _SpyStore:
     def delete_scope(self, scope):
         pass
 
+    def known_values(self, scope):
+        return ()
+
 
 class _AnyContainer:
     """Wraps a policy so every path may hold a container (depth/cycle tests)."""
