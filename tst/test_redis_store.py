@@ -755,15 +755,26 @@ class FromUrlTest(unittest.TestCase):
 
     def test_url_limit_options_are_rejected_without_showing_the_url(self):
         for option in ("socket_timeout=60", "socket_connect_timeout=60", "timeout=60", "retry_on_timeout=yes",
-                       "retry_on_error=TimeoutError", "db=0&socket_timeout="):
+                       "retry_on_error=TimeoutError", "db=0&socket_timeout=", "retry=x", "%72etry=x"):
             with self.subTest(option=option):
                 self.assert_fixed_error(
                     lambda: self.from_url(f"{self.URL}?{option}"),
                     "redis store: set timeouts and retries as arguments, not in the url",
                 )
         self.assertEqual([], self.seen)
-        self.from_url(f"{self.URL}?ssl_cert_reqs=required")
-        self.assertEqual(f"{self.URL}?ssl_cert_reqs=required", self.seen[0][0], "other options pass through")
+        self.from_url(f"{self.URL}?db=2&ssl_ca_certs=ca.pem")
+        self.assertEqual(f"{self.URL}?db=2&ssl_ca_certs=ca.pem", self.seen[0][0], "other options pass through")
+
+    def test_url_tls_verification_options_are_rejected_without_showing_the_url(self):
+        tls_url = "rediss://:hunter2@db.internal:6379/0"
+        for option in ("ssl_cert_reqs=none", "ssl_cert_reqs=required", "ssl_check_hostname=false",
+                       "ssl_exclude_verify_flags=VERIFY_X509_STRICT", "db=0&ssl_cert_reqs=", "%73sl_cert_reqs=none"):
+            with self.subTest(option=option):
+                self.assert_fixed_error(
+                    lambda: self.from_url(f"{tls_url}?{option}"),
+                    "redis store: tls verification options are not allowed in the url",
+                )
+        self.assertEqual([], self.seen, "no client is built")
 
     def test_bad_url_errors_hide_the_url(self):
         class Redis:
@@ -850,6 +861,32 @@ class RealRedisPyFromUrlTest(unittest.TestCase):
                 )
                 self.assertIsInstance(conn.retry._backoff, NoBackoff)
         self.assertEqual([], self.lookups, "building a store opens nothing")
+
+    def test_rediss_urls_keep_certificate_and_host_name_checks(self):
+        import ssl
+
+        import redis
+
+        conn = self.connection(RedisTokenStore.from_url("rediss://:hunter2@db.internal:6380/0"))
+        self.assertEqual((ssl.CERT_REQUIRED, True), (conn.cert_reqs, conn.check_hostname))
+        # Control: redis-py itself lets the URL turn both checks off; from_url refuses such a URL.
+        weak = "rediss://:hunter2@db.internal:6380/0?ssl_cert_reqs=none&ssl_check_hostname=false"
+        control = redis.Redis.from_url(weak).connection_pool.make_connection()
+        self.assertEqual((ssl.CERT_NONE, False), (control.cert_reqs, control.check_hostname))
+        with self.assertRaises(TokenStoreError) as caught:
+            RedisTokenStore.from_url(weak)
+        self.assertEqual("redis store: tls verification options are not allowed in the url", str(caught.exception))
+        self.assertEqual([], self.lookups)
+
+    def test_url_retry_option_cannot_replace_the_bounded_retry(self):
+        import redis
+
+        # Control: redis-py passes an unknown "retry" name through and lets it replace the Retry object.
+        control = redis.Redis.from_url(self.URL + "?retry=x", retry=None).connection_pool.connection_kwargs
+        self.assertEqual("x", control["retry"])
+        with self.assertRaises(TokenStoreError) as caught:
+            RedisTokenStore.from_url(self.URL + "?retry=x")
+        self.assertEqual("redis store: set timeouts and retries as arguments, not in the url", str(caught.exception))
 
     def capture_debug(self):
         records = []

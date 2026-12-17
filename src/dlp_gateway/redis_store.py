@@ -53,7 +53,12 @@ server blocks every caller of that instance. from_url therefore passes
 socket_timeout, socket_connect_timeout and Retry(NoBackoff(), retries) to
 redis-py explicitly (redis-py 8.2.1 would otherwise use 5 s timeouts; a
 directly built redis.Redis() also retries 10 times with backoff), and rejects
-URLs that set those options in the query string, where redis-py lets them win.
+URLs that set those options (or retry=) in the query string, where redis-py
+lets them win. These limits bound each socket wait and each attempt, not the
+total time of a call: a server that answers slowly but within the timeout can
+hold the lock longer. URLs that set ssl_cert_reqs, ssl_check_hostname or
+ssl_exclude_verify_flags are rejected too, so rediss:// keeps redis-py's
+certificate and host name checks.
 An injected client keeps whatever limits it was built with.
 """
 
@@ -89,10 +94,13 @@ DEFAULT_SOCKET_CONNECT_TIMEOUT_S = 2.0
 DEFAULT_RETRIES = 1
 MAX_TIMEOUT_S = 30.0
 MAX_RETRIES = 3
-# redis-py lets these URL query options override from_url's arguments.
+# redis-py lets URL query options override from_url's arguments (unknown names
+# pass through as keywords), so these are refused in the URL.
 _URL_LIMIT_OPTIONS = frozenset(
-    {"socket_timeout", "socket_connect_timeout", "timeout", "retry_on_timeout", "retry_on_error"}
+    {"socket_timeout", "socket_connect_timeout", "timeout", "retry", "retry_on_timeout", "retry_on_error"}
 )
+# These can turn off TLS certificate or host name checks; keep redis-py's defaults.
+_URL_TLS_OPTIONS = frozenset({"ssl_cert_reqs", "ssl_check_hostname", "ssl_exclude_verify_flags"})
 _REDIS_LOGGER = "redis"
 _PREFIX = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _UNAVAILABLE = "token store unavailable"
@@ -208,6 +216,8 @@ class RedisTokenStore:
             raise TokenStoreError("redis store: invalid url") from None
         if _URL_LIMIT_OPTIONS.intersection(query):
             raise TokenStoreError("redis store: set timeouts and retries as arguments, not in the url")
+        if _URL_TLS_OPTIONS.intersection(query):
+            raise TokenStoreError("redis store: tls verification options are not allowed in the url")
         try:
             client = redis.Redis.from_url(
                 url,
