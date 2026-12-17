@@ -49,6 +49,8 @@ PRIVATE = (FAKE_PASSWORD, FAKE_HOST, "default:", ":6380", ":6379")
 RUN = "dlpv21-202612180930-1a2b3c4d"
 OTHER_RUN = "dlpv21-202612180930-ffffffff"
 REPO = Path(__file__).resolve().parent.parent
+RUN_TIME = datetime(2026, 12, 18, 9, 30, tzinfo=UTC)  # the stamp in RUN and OTHER_RUN
+LATER = RUN_TIME + timedelta(minutes=60)
 
 
 def env(flag="1", url=FAKE_URL):
@@ -273,12 +275,44 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(self.before, self.server.snapshot())
 
     def test_delete_removes_only_exact_run_prefixes(self):
-        self.assertEqual({RUN: 3, OTHER_RUN: 7}, sweep(Inspector(FakeRedis(self.server)), delete=True))
+        self.assertEqual({RUN: 3, OTHER_RUN: 7}, sweep(Inspector(FakeRedis(self.server)), delete=True, now=LATER))
         after = self.server.snapshot()
         self.assertEqual([], keys_under(self.server, RUN) + keys_under(self.server, OTHER_RUN))
         self.assertEqual({k: v for k, v in self.before.items() if k in after}, after)
         self.assertEqual(len(self.before) - 10, len(after))
         self.assertEqual({}, sweep(Inspector(FakeRedis(self.server))))
+
+    def test_delete_skips_prefixes_younger_than_the_minimum_age(self):
+        for now in (RUN_TIME, RUN_TIME + timedelta(minutes=59, seconds=59), RUN_TIME - timedelta(days=1)):
+            with self.subTest(now=now):
+                self.assertEqual({RUN: 3, OTHER_RUN: 7}, sweep(Inspector(FakeRedis(self.server)), delete=True, now=now))
+                self.assertEqual(self.before, self.server.snapshot())
+        sweep(Inspector(FakeRedis(self.server)), delete=True, min_age_minutes=0, now=RUN_TIME)
+        self.assertEqual([], keys_under(self.server, RUN))
+
+    def test_minimum_age_is_validated(self):
+        for bad in (-1, 10_081, True, 1.5, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(LiveRedisError):
+                    sweep(Inspector(FakeRedis(self.server)), delete=True, min_age_minutes=bad)
+        self.assertTrue(live_redis.old_enough(RUN, 60, LATER))
+        self.assertFalse(live_redis.old_enough(RUN, 61, LATER))
+        with self.assertRaises(LiveRedisError):
+            live_redis.old_enough("dlpgw", 0, LATER)
+
+    def test_cli_delete_removes_only_old_prefixes(self):
+        old = "dlpv21-202001010000-0123abcd"
+        populate(self.server, old, sessions=1)
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            rc = live_redis.main(["sweep", "--delete"], inspector=Inspector(FakeRedis(self.server)))
+        self.assertEqual(0, rc)
+        lines = out.getvalue().splitlines()
+        self.assertIn(f"{old}: 3 keys removed", lines)
+        self.assertIn(f"{RUN}: 3 keys kept (younger than the minimum age)", lines)
+        self.assertEqual("total: 13 keys found under 3 run prefixes, 3 removed", lines[-1])
+        self.assertEqual([], keys_under(self.server, old))
+        self.assertEqual(self.before, self.server.snapshot())
 
     def test_cli_lists_prefixes_and_counts_only(self):
         out, err = io.StringIO(), io.StringIO()
@@ -340,6 +374,14 @@ class InspectorTest(unittest.TestCase):
             with self.subTest(reply=reply):
                 with self.assertRaises(LiveRedisError):
                     Inspector(mock.Mock(pttl=mock.Mock(return_value=reply))).pttl("k")
+
+    def test_non_utf8_key_names_get_their_own_fixed_text(self):
+        def scan_iter(match=None, count=None):
+            yield b"dlpv21-\xff:1"
+
+        with self.assertRaises(LiveRedisError) as caught:
+            Inspector(mock.Mock(scan_iter=scan_iter)).keys("*")
+        self.assertEqual(live_redis.BAD_KEY, str(caught.exception))
 
     def test_exists_and_keys_on_the_fake(self):
         server = FakeRedisServer()
@@ -440,6 +482,31 @@ class RealRedisPyInspectorTest(unittest.TestCase):
                     live_redis.inspect_client(environ=env(url=FAKE_URL + query))
                 self.assertEqual(message, str(caught.exception))
         self.assertEqual([], self.lookups)
+
+
+class QuietRedisLogsTest(unittest.TestCase):
+    def test_holds_the_redis_logger_at_error_and_keeps_stricter_levels(self):
+        redis_logger = logging.getLogger("redis")
+        self.addCleanup(redis_logger.setLevel, redis_logger.level)
+        for start, expected in ((logging.NOTSET, logging.ERROR), (logging.INFO, logging.ERROR), (logging.CRITICAL, logging.CRITICAL)):
+            with self.subTest(start=start):
+                redis_logger.setLevel(start)
+                self.assertEqual(start, live_redis.quiet_redis_logs())
+                self.assertEqual(expected, redis_logger.level)
+
+    def test_a_hello_fallback_style_warning_is_not_emitted(self):
+        redis_logger = logging.getLogger("redis")
+        self.addCleanup(redis_logger.setLevel, redis_logger.level)
+        records = []
+        handler = logging.Handler(logging.DEBUG)
+        handler.emit = lambda record: records.append(record.getMessage())
+        root = logging.getLogger()
+        self.addCleanup(root.removeHandler, handler)
+        root.addHandler(handler)
+        redis_logger.setLevel(logging.NOTSET)
+        live_redis.quiet_redis_logs()
+        logging.getLogger("redis.connection").warning("Server/proxy at %s does not support HELLO", FAKE_HOST)
+        self.assertEqual([], records)
 
 
 class LatencyStatisticsTest(unittest.TestCase):

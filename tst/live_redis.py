@@ -17,21 +17,27 @@ messages can name the host and port.
 Every run writes under its own key prefix dlpv21-<UTC yyyymmddHHMM>-<8 hex>.
 cleanup() touches only keys under one such prefix: it gives each a 15-minute
 backstop expiry first, then deletes it, then re-scans and fails if anything is
-left. sweep() lists (and with delete=True removes) keys under any dlpv21-*
-prefix that a killed run left behind. Use a database dedicated to this check.
+left. sweep() lists keys under any dlpv21-* prefix that a killed run left
+behind; with delete=True it removes only prefixes whose UTC stamp is at least
+min_age_minutes (default 60) old, so a run in progress is left alone. Use a
+database dedicated to this check.
 
-CLI (opted in): python -m tst.live_redis sweep [--delete]
+redis-py logs a WARNING naming the host and port if the server refuses HELLO;
+quiet_redis_logs() holds the "redis" logger at ERROR for a live run.
+
+CLI (opted in): python -m tst.live_redis sweep [--delete] [--min-age-minutes N]
 """
 
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import re
 import secrets
 import sys
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from dlp_gateway.redis_store import RedisTokenStore
 from dlp_gateway.store import TokenStoreError
@@ -45,6 +51,8 @@ __all__ = [
     "LiveRedisError",
     "cleanup",
     "inspect_client",
+    "old_enough",
+    "quiet_redis_logs",
     "live_url",
     "make_live_store",
     "new_prefix",
@@ -57,6 +65,8 @@ URL_VAR = "DLP_REDIS_LIVE_URL"
 BACKSTOP_MS = 900_000  # 15 minutes
 PREFIX_PATTERN = re.compile(r"dlpv21-[0-9]{12}-[0-9a-f]{8}")
 SWEEP_MATCH = "dlpv21-*"
+SWEEP_MIN_AGE_MINUTES = 60
+MAX_MIN_AGE_MINUTES = 10_080  # 7 days
 INSPECT_TIMEOUT_S = 2.0
 INSPECT_RETRIES = 1
 
@@ -67,6 +77,7 @@ NOT_TLS = "live redis check: DLP_REDIS_LIVE_URL must start with rediss://"
 NO_CLIENT = "live redis check: install the redis extra"
 BAD_PREFIX = "live redis check: invalid run prefix"
 UNAVAILABLE = "live redis check: server unavailable"
+BAD_KEY = "live redis check: unexpected key name"
 NO_BACKSTOP = "live redis check: backstop expiry was not applied"
 LEFTOVER = "live redis check: cleanup left keys behind"
 
@@ -79,6 +90,15 @@ class LiveRedisConfigError(Exception):
 
 class LiveRedisError(Exception):
     """A live server call or cleanup check failed; the text is fixed and secret-free."""
+
+
+def quiet_redis_logs() -> int:
+    """Hold the "redis" logger at ERROR (stricter levels kept); return the old level."""
+    redis_logger = logging.getLogger("redis")
+    previous = redis_logger.level
+    if previous < logging.ERROR:
+        redis_logger.setLevel(logging.ERROR)
+    return previous
 
 
 def _env(environ: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -146,12 +166,13 @@ class Inspector:
 
     def keys(self, match: str) -> list[str]:
         try:
-            found = [
-                key.decode("utf-8") if isinstance(key, bytes) else key
-                for key in self._client.scan_iter(match=match, count=500)
-            ]
+            raw = list(self._client.scan_iter(match=match, count=500))
         except Exception:
             raise LiveRedisError(UNAVAILABLE) from None
+        try:
+            found = [key.decode("utf-8") if isinstance(key, bytes) else key for key in raw]
+        except UnicodeDecodeError:
+            raise LiveRedisError(BAD_KEY) from None
         return sorted(set(found))
 
     def pttl(self, key: str) -> int:
@@ -226,12 +247,32 @@ def cleanup(prefix: str, inspector: Inspector) -> int:
     return removed
 
 
-def sweep(inspector: Inspector, *, delete: bool = False) -> dict[str, int]:
-    """Count keys per dlpv21 run prefix; with delete=True also remove them.
+def old_enough(prefix: str, min_age_minutes: int, now: datetime | None = None) -> bool:
+    """True if the prefix's UTC stamp is at least min_age_minutes before now."""
+    stamp = datetime.strptime(_check_prefix(prefix)[7:19], "%Y%m%d%H%M").replace(tzinfo=UTC)
+    return (now or datetime.now(UTC)) - stamp >= timedelta(minutes=min_age_minutes)
+
+
+def sweep(
+    inspector: Inspector,
+    *,
+    delete: bool = False,
+    min_age_minutes: int = SWEEP_MIN_AGE_MINUTES,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """Count keys per dlpv21 run prefix; with delete=True remove the old ones.
 
     Keys whose prefix is not an exact run prefix are never counted or touched.
-    Do not delete while another live run is in progress.
+    delete=True removes only prefixes at least min_age_minutes old (a stamp in
+    the future is never old), so a run in progress is skipped. Returns the
+    counts of every prefix found.
     """
+    if not (
+        isinstance(min_age_minutes, int)
+        and not isinstance(min_age_minutes, bool)
+        and 0 <= min_age_minutes <= MAX_MIN_AGE_MINUTES
+    ):
+        raise LiveRedisError("live redis check: invalid minimum age")
     counts: dict[str, list[str]] = {}
     for key in inspector.keys(SWEEP_MATCH):
         prefix, sep, _ = key.partition(":")
@@ -239,7 +280,8 @@ def sweep(inspector: Inspector, *, delete: bool = False) -> dict[str, int]:
             counts.setdefault(prefix, []).append(key)
     if delete:
         for prefix in counts:
-            cleanup(prefix, inspector)
+            if old_enough(prefix, min_age_minutes, now):
+                cleanup(prefix, inspector)
     return {prefix: len(keys) for prefix, keys in sorted(counts.items())}
 
 
@@ -248,19 +290,38 @@ def main(
 ) -> int:
     parser = argparse.ArgumentParser(prog="python -m tst.live_redis")
     parser.add_argument("command", choices=("sweep",))
-    parser.add_argument("--delete", action="store_true", help="remove the listed keys (default: list only)")
+    parser.add_argument("--delete", action="store_true", help="remove old run prefixes (default: list only)")
+    parser.add_argument(
+        "--min-age-minutes",
+        type=int,
+        default=SWEEP_MIN_AGE_MINUTES,
+        help=f"with --delete, skip prefixes younger than this (default {SWEEP_MIN_AGE_MINUTES})",
+    )
     args = parser.parse_args(argv)
+    if not 0 <= args.min_age_minutes <= MAX_MIN_AGE_MINUTES:
+        parser.error(f"--min-age-minutes must be 0-{MAX_MIN_AGE_MINUTES}")
+    previous = quiet_redis_logs()
+    now = datetime.now(UTC)
     try:
         if inspector is None:
             inspector = inspect_client(environ=environ)
-        counts = sweep(inspector, delete=args.delete)
+        counts = sweep(inspector, delete=args.delete, min_age_minutes=args.min_age_minutes, now=now)
     except (LiveRedisConfigError, LiveRedisError, TokenStoreError) as error:
         print(str(error), file=sys.stderr)
         return 2
-    action = "removed" if args.delete else "found"
+    finally:
+        logging.getLogger("redis").setLevel(previous)
+    removed = 0
     for prefix, count in counts.items():
+        if not args.delete:
+            action = "found"
+        elif old_enough(prefix, args.min_age_minutes, now):
+            action, removed = "removed", removed + count
+        else:
+            action = "kept (younger than the minimum age)"
         print(f"{prefix}: {count} keys {action}")
-    print(f"total: {sum(counts.values())} keys {action} under {len(counts)} run prefixes")
+    summary = f"total: {sum(counts.values())} keys found under {len(counts)} run prefixes"
+    print(summary + (f", {removed} removed" if args.delete else ""))
     return 0
 
 
