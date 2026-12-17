@@ -25,9 +25,11 @@ from dlp_gateway.contracts import GatewayContext
 
 __all__ = [
     "InMemoryTokenStore",
+    "TOKEN_PATTERN",
     "TokenScope",
     "TokenStore",
     "TokenStoreError",
+    "find_tokens",
 ]
 
 TAG_LENGTH = 6
@@ -35,15 +37,23 @@ _TAG_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789"  # no 0/O, 1/I/L, U
 _TAG_PATTERN = re.compile(rf"[A-Z0-9]{{{TAG_LENGTH}}}")
 # Categories have no digits so "[GOV_ID_12_K7P4D2]" parses one way only.
 _CATEGORY_PATTERN = re.compile(r"[A-Z]+(?:_[A-Z]+)*")
-_TOKEN_PATTERN = re.compile(
+TOKEN_PATTERN = re.compile(
     rf"\[(?P<category>[A-Z]+(?:_[A-Z]+)*)_(?P<counter>[1-9][0-9]*)"
     rf"_(?P<tag>[A-Z0-9]{{{TAG_LENGTH}}})\]"
 )
+"""The one placeholder grammar; search it to find tokens inside longer text."""
 _MAX_TAG_ATTEMPTS = 16
 
 
 class TokenStoreError(ValueError):
     """Invalid store input or state; the message is a fixed reason only."""
+
+
+def find_tokens(text: str) -> tuple[str, ...]:
+    """Return every placeholder literal in text, in order, repeats included."""
+    if not isinstance(text, str):
+        raise TokenStoreError("text: expected a string")
+    return tuple(match.group(0) for match in TOKEN_PATTERN.finditer(text))
 
 
 def _require_identifier(value: object, reason: str) -> str:
@@ -140,7 +150,7 @@ class InMemoryTokenStore:
 
     def resolve(self, scope: TokenScope, token: object) -> str | None:
         _check_scope(scope)
-        if not isinstance(token, str) or not _TOKEN_PATTERN.fullmatch(token):
+        if not isinstance(token, str) or not TOKEN_PATTERN.fullmatch(token):
             return None
         with self._lock:
             state = self._scopes.get(scope)

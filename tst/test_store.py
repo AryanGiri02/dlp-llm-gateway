@@ -4,10 +4,12 @@ import unittest
 
 from dlp_gateway.contracts import GatewayContext
 from dlp_gateway.store import (
+    TOKEN_PATTERN,
     InMemoryTokenStore,
     TokenScope,
     TokenStore,
     TokenStoreError,
+    find_tokens,
 )
 
 TENANT = "tenant-acme"
@@ -231,6 +233,31 @@ class TagTest(unittest.TestCase):
             stuck.get_or_create(_scope(tenant="tenant-other"), "NAME", "Alice")
         self.assertNotIn("SAME11", str(caught.exception))
         self.assertNotIn("tenant-other", str(caught.exception))
+
+
+class FindTokensTest(unittest.TestCase):
+    def test_finds_embedded_tokens_in_order_with_repeats(self):
+        text = "Hi [NAME_1_K7P4D2], mail ([EMAIL_2_QW3RT9])![NAME_1_K7P4D2].[GOV_ID_12_ZX8CV7]"
+        self.assertEqual(
+            ("[NAME_1_K7P4D2]", "[EMAIL_2_QW3RT9]", "[NAME_1_K7P4D2]", "[GOV_ID_12_ZX8CV7]"),
+            find_tokens(text),
+        )
+
+    def test_ignores_near_misses_and_plain_text(self):
+        for text in ("", "plain", "[NAME_1]", "[NAME_01_K7P4D2]", "[name_1_K7P4D2]", "[NAME_1_K7P4D]", "[NAME_1_K7P4D2X]", "[NAME_1_k7p4d2]"):
+            with self.subTest(text=text):
+                self.assertEqual((), find_tokens(text))
+        self.assertEqual(("[NAME_1_K7P4D2]",), find_tokens("[[NAME_1_K7P4D2]]"))
+
+    def test_store_tokens_match_the_public_pattern(self):
+        store = InMemoryTokenStore()
+        token = store.get_or_create(_scope(), "GOV_ID", "123")
+        self.assertIsNotNone(TOKEN_PATTERN.fullmatch(token))
+        self.assertEqual((token,), find_tokens(f"id={token};"))
+
+    def test_rejects_non_string_text_safely(self):
+        with self.assertRaises(TokenStoreError):
+            find_tokens(None)
 
 
 class ConcurrencyTest(unittest.TestCase):
