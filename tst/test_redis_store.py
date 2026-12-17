@@ -193,8 +193,12 @@ class FakeRedisSemanticsTest(unittest.TestCase):
         pairs += [(redis.client.Pipeline, FakePipeline, name) for name in pipeline_names]
         for real, fake, name in pairs:
             with self.subTest(cls=fake.__name__, method=name):
-                real_params = list(inspect.signature(getattr(real, name)).parameters)
-                fake_params = list(inspect.signature(getattr(fake, name)).parameters)
+                real_params = [
+                    (p.name, p.kind, p.default) for p in inspect.signature(getattr(real, name)).parameters.values()
+                ]
+                fake_params = [
+                    (p.name, p.kind, p.default) for p in inspect.signature(getattr(fake, name)).parameters.values()
+                ]
                 self.assertEqual(real_params, fake_params)
 
     def test_expiry_semantics(self):
