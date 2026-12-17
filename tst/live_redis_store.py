@@ -13,11 +13,30 @@ from_url under a new dlpv21-* prefix, so every store starts empty as the
 contract requires. After each test, cleanup() removes every key under the
 prefixes that test created (including the permanent counter and tag keys)
 and fails if any is left. Only synthetic values are used.
+
+Beyond the contract, live-only cases check TLS settings and refusals, a
+wrong password failing closed without exposing secrets, races between
+separate instances (each with its own connection pool), inactivity expiry
+and prefix-scoped cleanup. A failed assertion never prints the URL, host or
+password: secret checks use fixed failure messages.
 """
 
 import importlib.util
+import logging
+import os
+import random
+import secrets
+import socket
+import ssl
+import threading
+import time
+import traceback
 import unittest
+from unittest import mock
+from urllib.parse import urlsplit, urlunsplit
 
+from dlp_gateway.redis_store import RedisTokenStore
+from dlp_gateway.store import TOKEN_PATTERN, TokenScope, TokenStoreError
 from tst import live_redis
 from tst.store_contract import (
     ConcurrencyContract,
@@ -30,6 +49,11 @@ from tst.store_contract import (
 )
 
 CONTRACT_TTL_MS = 60_000
+SHORT_TTL_MS = 2_000
+RACE_INSTANCES = 8
+RACE_VALUES = 20
+RACE_SECONDS = 10.0
+TENANT = "tenant-live"
 _RUN = {"inspector": None, "prefixes": []}
 
 
@@ -144,6 +168,288 @@ class LiveTtlFindTokensTest(LiveTtlStoreCase, FindTokensContract, unittest.TestC
 
 class LiveTtlConcurrencyTest(LiveTtlStoreCase, ConcurrencyContract, unittest.TestCase):
     pass
+
+
+def live_scope(session="session-1"):
+    return TokenScope(tenant_id=TENANT, session_id=session)
+
+
+def person(index):
+    return f"zz-person-{index}@example.test"
+
+
+def run_threads(targets):
+    """Start every target behind one barrier; return the exceptions they raised."""
+    barrier = threading.Barrier(len(targets))
+    errors = []
+
+    def wrap(target):
+        try:
+            barrier.wait()
+            target()
+        except Exception as error:  # collected and asserted by the caller
+            errors.append(type(error).__name__ + ": " + str(error))
+
+    threads = [threading.Thread(target=wrap, args=(target,)) for target in targets]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return errors
+
+
+class LiveTransportTest(LiveStoreCase, unittest.TestCase):
+    """T1-T4: TLS on before the first command; refusals; a bad password fails closed."""
+
+    def assert_absent(self, text, private):
+        for index, value in enumerate(private):
+            # Fixed message: never let a failure print the secret itself.
+            self.assertFalse(value and value in text, f"private value #{index} leaked")
+
+    def refuse_network(self):
+        opened = []
+
+        def refuse(*args, **kwargs):
+            opened.append(1)
+            raise OSError("network refused by test")
+
+        for target in ("socket.getaddrinfo", "socket.create_connection"):
+            patcher = mock.patch(target, refuse)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(socket.socket, "connect", refuse)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return opened
+
+    def test_t1_tls_is_verified_before_the_first_command(self):
+        from redis.connection import SSLConnection
+
+        store = self.live_store()
+        pool = store._client.connection_pool
+        self.assertIs(SSLConnection, pool.connection_class)
+        conn = pool.make_connection()  # built, not connected
+        self.assertEqual((ssl.CERT_REQUIRED, True), (conn.cert_reqs, conn.check_hostname))
+        token = store.get_or_create(live_scope(), "EMAIL", person(1))
+        self.assertEqual(person(1), store.resolve(live_scope(), token))
+
+    def test_t2_plaintext_url_is_refused_before_any_socket(self):
+        url = live_redis.live_url()
+        environ = dict(os.environ, **{live_redis.URL_VAR: "redis://" + url[len("rediss://") :]})
+        opened = self.refuse_network()
+        with self.assertRaises(live_redis.LiveRedisConfigError) as caught:
+            live_redis.make_live_store(self.new_prefix(), environ=environ)
+        self.assertEqual(live_redis.NOT_TLS, str(caught.exception))
+        self.assertEqual([], opened)
+
+    def test_t3_verification_off_url_is_refused_before_any_socket(self):
+        url = live_redis.live_url()
+        joiner = "&" if "?" in url else "?"
+        opened = self.refuse_network()
+        for option in ("ssl_cert_reqs=none", "ssl_check_hostname=false"):
+            with self.subTest(option=option):
+                with self.assertRaises(TokenStoreError) as caught:
+                    RedisTokenStore.from_url(url + joiner + option, key_prefix=self.new_prefix())
+                self.assertEqual("redis store: tls verification options are not allowed in the url", str(caught.exception))
+        self.assertEqual([], opened)
+
+    def test_t4_wrong_password_fails_closed_and_exposes_nothing(self):
+        url = live_redis.live_url()
+        parts = urlsplit(url)
+        self.assertTrue(parts.password, "live redis check: the url carries no password")
+        wrong = "zz-wrong-" + secrets.token_hex(8)
+        user = parts.username or ""
+        netloc = f"{user}:{wrong}@{parts.hostname}" + (f":{parts.port}" if parts.port else "")
+        bad_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        records = []
+        handler = logging.Handler(logging.DEBUG)
+        handler.emit = lambda record: records.append(record.getMessage())
+        root = logging.getLogger()
+        self.addCleanup(root.removeHandler, handler)
+        self.addCleanup(root.setLevel, root.level)
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        store = RedisTokenStore.from_url(bad_url, key_prefix=self.new_prefix())
+        with self.assertRaises(TokenStoreError) as caught:
+            store.get_or_create(live_scope(), "EMAIL", person(1))
+        error = caught.exception
+        self.assertEqual("token store unavailable", str(error))
+        self.assertIsNone(error.__cause__)
+        text = "\n".join(
+            [str(error), repr(error), repr(store), *traceback.format_exception(error), *records]
+        )
+        self.assert_absent(text, [parts.hostname, parts.password, wrong, url, bad_url, person(1)])
+
+
+class LiveMultiInstanceTest(LiveStoreCase, unittest.TestCase):
+    """M1-M4: separate from_url instances (own pools) sharing one prefix."""
+
+    def instances(self, count, **kwargs):
+        prefix = self.new_prefix()
+        return [self.live_store(prefix, **kwargs) for _ in range(count)]
+
+    def test_m1_instances_share_tokens_resolution_and_deletion(self):
+        first, second = self.instances(2)
+        mine = live_scope()
+        token = first.get_or_create(mine, "EMAIL", person(1))
+        self.assertEqual(token, second.get_or_create(mine, "EMAIL", person(1)))
+        self.assertEqual(person(1), second.resolve(mine, token))
+        other = second.get_or_create(mine, "EMAIL", person(2))
+        self.assertNotEqual(token, other)
+        self.assertEqual((("EMAIL", person(1)), ("EMAIL", person(2))), first.known_values(mine))
+        second.delete_scope(mine)
+        self.assertIsNone(first.resolve(mine, token))
+        self.assertEqual((), first.known_values(mine))
+
+    def test_m2_first_value_race_in_a_new_scope_yields_one_tag_and_token(self):
+        stores = self.instances(RACE_INSTANCES)
+        mine = live_scope("session-race")
+        results = []
+        errors = run_threads([lambda s=s: results.append(s.get_or_create(mine, "EMAIL", person(1))) for s in stores])
+        self.assertEqual([], errors)
+        self.assertEqual(1, len(set(results)), "every instance got the same token")
+        for store in stores:
+            self.assertEqual(person(1), store.resolve(mine, results[0]))
+        self.assertEqual(1, len(self.inspector.keys(self.prefixes[-1] + ":c:*")), "one scope tag")
+
+    def test_m3_many_instances_and_values_never_share_a_token(self):
+        stores = self.instances(RACE_INSTANCES)
+        mine = live_scope("session-many")
+        seen = []
+
+        def work(store):
+            order = list(range(RACE_VALUES))
+            random.shuffle(order)
+            for index in order:
+                seen.append((index, store.get_or_create(mine, "EMAIL", person(index))))
+
+        errors = run_threads([lambda s=s: work(s) for s in stores])
+        self.assertEqual([], errors)
+        by_value = {}
+        for index, token in seen:
+            by_value.setdefault(index, set()).add(token)
+        self.assertEqual(RACE_VALUES, len(by_value))
+        self.assertTrue(all(len(tokens) == 1 for tokens in by_value.values()), "one token per value")
+        tokens = [next(iter(t)) for t in by_value.values()]
+        self.assertEqual(RACE_VALUES, len(set(tokens)), "no token shared by two values")
+        for index, found in by_value.items():
+            self.assertEqual(person(index), stores[index % len(stores)].resolve(mine, next(iter(found))))
+
+    def test_m4_writes_racing_deletes_never_rebind_a_token(self):
+        writers = self.instances(4)
+        prefix = self.prefixes[-1]
+        deleter = self.live_store(prefix)
+        mine = live_scope("session-churn")
+        stop = time.monotonic() + RACE_SECONDS
+        bound = {}
+        conflicts = []
+        lock = threading.Lock()
+
+        def record(token, value):
+            with lock:
+                if bound.setdefault(token, value) != value:
+                    conflicts.append(1)
+
+        refusals = []
+
+        def write(store, offset):
+            index = offset
+            while time.monotonic() < stop:
+                value = person(index % 10)
+                index += 1
+                try:
+                    token = store.get_or_create(mine, "EMAIL", value)
+                except TokenStoreError as error:
+                    # Known fail-closed refusal: the scope was deleted and recreated
+                    # between this call's first read and its token check.
+                    if str(error) != "token store integrity check failed":
+                        raise
+                    refusals.append(1)
+                    continue
+                record(token, value)
+                resolved = store.resolve(mine, token)
+                if resolved is not None:
+                    record(token, resolved)
+
+        def delete():
+            while time.monotonic() < stop:
+                deleter.delete_scope(mine)
+                time.sleep(0.05)
+
+        targets = [lambda s=s, o=o: write(s, o) for o, s in enumerate(writers)] + [delete]
+        errors = run_threads(targets)
+        self.assertEqual([], errors)
+        self.assertEqual([], conflicts, "a token string was bound to two values")
+        self.assertGreater(len(bound), 10, "the race produced several scope lifetimes")
+        self.assertLess(len(refusals), len(bound), "refusals stay the exception")
+        self.assertTrue(all(TOKEN_PATTERN.fullmatch(token) for token in bound))
+
+
+class LiveExpiryTest(LiveStoreCase, unittest.TestCase):
+    """E1-E5: inactivity expiry on a short idle_ttl_ms, and the permanent keys."""
+
+    IDLE_TTL_MS = SHORT_TTL_MS
+
+    def scope_key(self, prefix):
+        keys = self.inspector.keys(prefix + ":s:*")
+        self.assertEqual(1, len(keys))
+        return keys[0]
+
+    def test_e1_to_e3_write_refresh_and_idle_expiry(self):
+        store = self.live_store()
+        prefix = self.prefixes[-1]
+        mine = live_scope()
+        token = store.get_or_create(mine, "EMAIL", person(1))
+        key = self.scope_key(prefix)
+        self.assertTrue(0 < self.inspector.pttl(key) <= SHORT_TTL_MS, "E1: write sets the idle expiry")
+        time.sleep(1.2)
+        self.assertEqual(person(1), store.resolve(mine, token))
+        self.assertGreater(self.inspector.pttl(key), 1_500, "E2: resolve refreshes the expiry")
+        time.sleep(3.5)
+        self.assertFalse(self.inspector.exists(key))
+        self.assertIsNone(store.resolve(mine, token), "E3: an idle scope expires")
+        self.assertEqual((), store.known_values(mine))
+        again = store.get_or_create(mine, "EMAIL", person(1))
+        self.assertNotEqual(token, again)
+        old_tag, new_tag = token[-7:-1], again[-7:-1]
+        self.assertNotEqual(old_tag, new_tag, "E3: the new lifetime gets a never-used tag")
+        self.assertIsNone(store.resolve(mine, token))
+        self.assertEqual(person(1), store.resolve(mine, again))
+
+    def test_e4_delete_never_recreates_a_scope(self):
+        store = self.live_store()
+        prefix = self.prefixes[-1]
+        store.delete_scope(live_scope("session-absent"))
+        self.assertEqual([], self.inspector.keys(prefix + ":s:*"))
+        store.get_or_create(live_scope(), "EMAIL", person(1))
+        key = self.scope_key(prefix)
+        time.sleep(3.0)
+        store.delete_scope(live_scope())
+        self.assertFalse(self.inspector.exists(key), "deleting an expired scope leaves nothing")
+
+    def test_e5_counter_and_tag_keys_are_permanent(self):
+        store = self.live_store()
+        prefix = self.prefixes[-1]
+        token = store.get_or_create(live_scope(), "EMAIL", person(1))
+        counter = f"{prefix}:c:{token[-7:-1]}"
+        for key in (counter, f"{prefix}:tags"):
+            self.assertEqual(-1, self.inspector.pttl(key), "permanent key has no expiry until cleanup")
+
+
+class LiveCleanupTest(LiveStoreCase, unittest.TestCase):
+    """K1-K2: cleanup removes only its own prefix and leaves zero keys."""
+
+    def test_cleanup_removes_only_its_own_prefix(self):
+        mine, theirs = self.new_prefix(), self.new_prefix()
+        for prefix in (mine, theirs):
+            store = self.live_store(prefix, idle_ttl_ms=None)
+            for index in range(3):
+                store.get_or_create(live_scope(f"session-{index}"), "EMAIL", person(index))
+        before = self.inspector.keys(theirs + ":*")
+        self.assertEqual(7, len(self.inspector.keys(mine + ":*")), "3 scopes, 3 counters, 1 tag set")
+        self.assertEqual(7, live_redis.cleanup(mine, self.inspector))
+        self.assertEqual([], self.inspector.keys(mine + ":*"))
+        self.assertEqual(before, self.inspector.keys(theirs + ":*"))
 
 
 if __name__ == "__main__":
