@@ -3,7 +3,16 @@
 A Detector returns where sensitive text is (start/end offsets plus a gateway
 category such as NAME or EMAIL), never the text itself. PresidioDetector adapts
 Microsoft Presidio's AnalyzerEngine (MIT) running a local spaCy model (spaCy
-and en_core_web_sm are MIT); nothing is sent to a hosted service or an LLM.
+and en_core_web_sm are MIT); no text is sent to a hosted service or an LLM.
+
+from_spacy_model also keeps the engine offline and quiet:
+* it sets TLDEXTRACT_PUBLIC_SUFFIX_LIST_URLS="" unless the caller already set
+  it, so Presidio's email recognizer uses tldextract's bundled suffix list
+  instead of downloading the public list. tldextract reads this when it is
+  first imported, so set it yourself if tldextract was imported earlier;
+* it raises the "presidio-analyzer" logger to WARNING (stricter levels are
+  kept), because that logger's DEBUG output includes raw text. The root
+  logger is not touched.
 
 Presidio and spaCy are optional: they are imported only by
 PresidioDetector.from_spacy_model, so this module and its tests work without
@@ -17,14 +26,17 @@ ordered by offset. Text is never logged or stored, and DetectorError carries a
 fixed reason only, never text or analyzer messages. Detection finds spans; it
 does not decide who may see data (authorization stays with the HR system).
 
-Known Presidio behaviour (2.2.366 with en_core_web_sm 3.8.0): its email
-recognizer rejects reserved TLDs such as ".test", so "x@hr.test" is not found
-as EMAIL; addresses on real TLDs such as example.com are.
+Detection is best effort (PDF C1a). See KNOWN_GAPS for what the real engine
+missed when measured; integration must add pattern recognizers for any
+synthetic formats it relies on, and must not treat "nothing detected" as
+"no PII".
 """
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -37,6 +49,7 @@ __all__ = [
     "DetectionResult",
     "Detector",
     "DetectorError",
+    "KNOWN_GAPS",
     "PresidioDetector",
 ]
 
@@ -61,6 +74,21 @@ _CATEGORIES = frozenset({"NAME", "GOV_ID", "BANK", "EMAIL", "PHONE", "SYS_ID"})
 # Presidio scores a phone number without context words at 0.4 (checked with
 # presidio-analyzer 2.2.366), so a 0.5 default would silently drop phones.
 DEFAULT_SCORE_THRESHOLD = 0.35
+
+KNOWN_GAPS: tuple[str, ...] = (
+    # Measured with presidio-analyzer 2.2.366, spaCy 3.8.21, en_core_web_sm 3.8.0.
+    "email on a reserved TLD such as .test is not detected",
+    "phone numbers phonenumbers rejects as invalid, such as +1-555-01xx, are not detected",
+    "SSNs starting with 000 are rejected by Presidio's SSN recognizer",
+    "lower-case names can be missed (for example a fully lower-case first and last name)",
+    "non-Latin names (for example Polish diacritics or CJK) are missed by en_core_web_sm",
+    "capitalized non-names (for example a department such as Platform) can be flagged as NAME",
+    "there is no Presidio entity for internal system ids (SYS_ID)",
+)
+"""Measured best-effort limits; cover required synthetic formats with patterns."""
+
+_PSL_URLS_ENV = "TLDEXTRACT_PUBLIC_SUFFIX_LIST_URLS"
+_PRESIDIO_LOGGER = "presidio-analyzer"
 _INSTALL_HINT = (
     "detector unavailable: install presidio-analyzer and the spaCy model "
     "en_core_web_sm"
@@ -174,6 +202,13 @@ class PresidioDetector:
         Raises DetectorError if presidio-analyzer, spaCy or the model is not
         installed; nothing is downloaded.
         """
+        # Offline by default: an empty list stops tldextract's suffix-list
+        # download. Must happen before tldextract is imported via Presidio.
+        os.environ.setdefault(_PSL_URLS_ENV, "")
+        # Presidio's DEBUG logs contain raw analyzed text (PII); keep them off.
+        presidio_logger = logging.getLogger(_PRESIDIO_LOGGER)
+        if presidio_logger.level < logging.WARNING:
+            presidio_logger.setLevel(logging.WARNING)
         try:
             import spacy.util
             from presidio_analyzer import AnalyzerEngine

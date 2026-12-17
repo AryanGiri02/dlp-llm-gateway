@@ -1,7 +1,11 @@
 import dataclasses
 import importlib.util
+import logging
+import os
+import socket
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from dlp_gateway.detector import (
     DEFAULT_ENTITY_CATEGORIES,
@@ -9,8 +13,12 @@ from dlp_gateway.detector import (
     DetectionResult,
     Detector,
     DetectorError,
+    KNOWN_GAPS,
     PresidioDetector,
 )
+
+PSL_ENV = "TLDEXTRACT_PUBLIC_SUFFIX_LIST_URLS"
+PRESIDIO_INSTALLED = importlib.util.find_spec("presidio_analyzer") is not None
 
 NAME = "Zyx Quorvath-Ölmsted"
 EMAIL = "zyx.quorvath@hr.test"
@@ -198,6 +206,51 @@ class SafeFailureTest(unittest.TestCase):
         self.assertIsNone(caught.exception.__cause__)
 
 
+class PrivacyDefaultsTest(unittest.TestCase):
+    def setUp(self):
+        self.logger = logging.getLogger("presidio-analyzer")
+        self.saved_level = self.logger.level
+        self.root_level = logging.getLogger().level
+        self.addCleanup(self.logger.setLevel, self.saved_level)
+
+    def build(self):
+        try:
+            PresidioDetector.from_spacy_model()
+        except DetectorError as error:
+            if PRESIDIO_INSTALLED:
+                raise
+            self.assertTrue(error.reason.startswith("detector unavailable"))
+
+    def test_offline_suffix_list_is_the_default(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop(PSL_ENV, None)
+            self.build()
+            self.assertEqual("", os.environ[PSL_ENV])
+
+    def test_caller_suffix_list_setting_is_kept(self):
+        with mock.patch.dict(os.environ, {PSL_ENV: "file:///opt/psl/list.dat"}):
+            self.build()
+            self.assertEqual("file:///opt/psl/list.dat", os.environ[PSL_ENV])
+
+    def test_presidio_logger_is_raised_to_warning_and_root_untouched(self):
+        self.logger.setLevel(logging.NOTSET)
+        with mock.patch.dict(os.environ, {PSL_ENV: ""}):
+            self.build()
+        self.assertEqual(logging.WARNING, self.logger.level)
+        self.assertEqual(self.root_level, logging.getLogger().level)
+
+    def test_stricter_presidio_logger_level_is_kept(self):
+        self.logger.setLevel(logging.ERROR)
+        with mock.patch.dict(os.environ, {PSL_ENV: ""}):
+            self.build()
+        self.assertEqual(logging.ERROR, self.logger.level)
+
+    def test_known_gaps_are_documented_without_values(self):
+        joined = " ".join(KNOWN_GAPS)
+        for gap in (".test", "555-01xx", "000", "lower-case", "non-Latin", "SYS_ID"):
+            self.assertIn(gap, joined)
+
+
 class ValueSafetyTest(unittest.TestCase):
     def test_results_and_repr_hold_offsets_not_text(self):
         text = f"Ask {NAME} at {EMAIL}"
@@ -238,19 +291,45 @@ class ValueSafetyTest(unittest.TestCase):
         self.assertEqual((), run(NoFindings(), "anything"))
 
 
-@unittest.skipUnless(importlib.util.find_spec("presidio_analyzer"), "presidio-analyzer not installed")
+class _Capture(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.DEBUG)
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(f"{record.name} {record.getMessage()} {record.exc_text or ''}")
+
+
+@unittest.skipUnless(PRESIDIO_INSTALLED, "presidio-analyzer not installed")
 class PresidioSmokeTest(unittest.TestCase):
     """Runs only where presidio-analyzer and en_core_web_sm are installed.
 
     Uses synthetic values only (555 numbers, reserved example/.test domains).
+    Network connects are blocked while the engine is built and first used.
     """
 
     @classmethod
     def setUpClass(cls):
-        cls.detector = PresidioDetector.from_spacy_model()
+        cls.connects = []
+
+        def blocked_connect(sock, address):
+            cls.connects.append(address)
+            raise OSError("network blocked in smoke test")
+
+        with mock.patch.object(socket.socket, "connect", blocked_connect):
+            cls.detector = PresidioDetector.from_spacy_model()
+            cls.first = cls.detector.detect("email avery.example@example.com now")
 
     def found(self, text):
         return {(d.category, text[d.start : d.end]) for d in self.detector.detect(text).detections}
+
+    def test_engine_runs_offline(self):
+        from tldextract import tldextract
+
+        self.assertEqual([], self.connects)
+        if os.environ.get(PSL_ENV) == "":
+            self.assertEqual((), tldextract.TLD_EXTRACTOR.suffix_list_urls)
+        self.assertEqual(("EMAIL",), tuple(d.category for d in self.first.detections))
 
     def test_real_presidio_detects_names_emails_and_phones(self):
         text = "Please ask Zyx Quorvath to email avery.example@example.com or call 212-555-0142."
@@ -259,6 +338,24 @@ class PresidioSmokeTest(unittest.TestCase):
         self.assertIn(("EMAIL", "avery.example@example.com"), found)
         self.assertIn(("PHONE", "212-555-0142"), found)
 
+    def test_debug_logging_never_records_analyzed_values(self):
+        canaries = ("Zyx", "Quorvath", "zyx@example.com", "212-555-0142", "212")
+        text = "Please make Zyx Quorvath my contact, mail zyx@example.com, call 212-555-0142."
+        root = logging.getLogger()
+        capture = _Capture()
+        saved = root.level
+        root.addHandler(capture)
+        root.setLevel(logging.DEBUG)
+        try:
+            self.detector.detect(text)
+            logging.getLogger("presidio-analyzer").debug("probe %s", "ignored")
+        finally:
+            root.removeHandler(capture)
+            root.setLevel(saved)
+        logged = "\n".join(capture.messages)
+        for canary in canaries:
+            self.assertNotIn(canary, logged)
+
     def test_reserved_test_domain_email_is_not_detected(self):
         """Pins a real Presidio gap: .test emails are not recognised as EMAIL.
 
@@ -266,6 +363,12 @@ class PresidioSmokeTest(unittest.TestCase):
         recognizer) before claiming free-text email coverage for .test data.
         """
         self.assertNotIn("EMAIL", {category for category, _ in self.found("email avery.example@hr.test now")})
+
+    def test_measured_gaps_still_hold(self):
+        """Pins KNOWN_GAPS so a Presidio upgrade that changes them is noticed."""
+        self.assertEqual(set(), self.found("call +1-555-0100 today"))
+        self.assertNotIn("GOV_ID", {c for c, _ in self.found("My SSN is 000-12-3456.")})
+        self.assertEqual(set(), self.found("set emergency contact to priya sharma"))
 
 
 if __name__ == "__main__":
