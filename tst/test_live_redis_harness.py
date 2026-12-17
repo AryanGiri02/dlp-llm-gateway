@@ -22,7 +22,7 @@ from unittest import mock
 from dlp_gateway import redis_store
 from dlp_gateway.redis_store import RedisTokenStore
 from dlp_gateway.store import TokenStoreError
-from tst import live_redis
+from tst import live_redis, live_redis_latency
 from tst.fake_redis import FakeClock, FakeRedis, FakeRedisServer
 from tst.live_redis import (
     BACKSTOP_MS,
@@ -442,15 +442,83 @@ class RealRedisPyInspectorTest(unittest.TestCase):
         self.assertEqual([], self.lookups)
 
 
+class LatencyStatisticsTest(unittest.TestCase):
+    def test_nearest_rank_percentiles(self):
+        ordered = list(range(1, 101))
+        self.assertEqual(50, live_redis_latency.percentile(ordered, 50))
+        self.assertEqual(95, live_redis_latency.percentile(ordered, 95))
+        self.assertEqual(100, live_redis_latency.percentile(ordered, 100))
+        self.assertEqual(1, live_redis_latency.percentile(ordered, 0.5))
+        self.assertEqual(7, live_redis_latency.percentile([7], 99))
+        for bad in (0, -1, 101):
+            with self.assertRaises(ValueError):
+                live_redis_latency.percentile(ordered, bad)
+        with self.assertRaises(ValueError):
+            live_redis_latency.percentile([], 50)
+
+    def test_summary_in_milliseconds_ignores_input_order(self):
+        samples = [ms * 1_000_000 for ms in (5, 1, 4, 2, 3, 10, 6, 9, 7, 8)]
+        self.assertEqual(
+            {"n": 10, "p50": 5.0, "p95": 10.0, "p99": 10.0, "max": 10.0, "mean": 5.5},
+            live_redis_latency.summarize(samples),
+        )
+        with self.assertRaises(ValueError):
+            live_redis_latency.summarize([])
+
+    def test_round_trips_and_table(self):
+        self.assertEqual(3.0, live_redis_latency.round_trips(30.0, 10.0))
+        self.assertIsNone(live_redis_latency.round_trips(30.0, 0.0))
+        stats = live_redis_latency.summarize([20_000_000, 40_000_000])
+        table = live_redis_latency.format_table({"new value in existing scope": stats, "other": stats}, 10.0)
+        rows = table.splitlines()
+        self.assertEqual(5, len(rows))
+        self.assertTrue(rows[2].startswith("new value in existing scope"))
+        self.assertTrue(rows[2].rstrip().endswith("2.0    3"), rows[2])
+        self.assertTrue(rows[3].rstrip().endswith("-"), rows[3])
+
+    def test_measure_runs_offline_on_the_fake(self):
+        class PingRedis(FakeRedis):
+            def ping(self, **kwargs):
+                return True
+
+        server = FakeRedisServer()
+        built = []
+
+        def make_store():
+            built.append(1)
+            return RedisTokenStore(PingRedis(server), key_prefix=RUN)
+
+        rows = live_redis_latency.measure(
+            make_store, Inspector(PingRedis(server)).ping, samples=5, warmup=1, cold=2, contended_seconds=0.05
+        )
+        expected = ["cold connect (first command)", "PING (baseline RTT)", *live_redis_latency.EXPECTED_ROUND_TRIPS]
+        self.assertEqual([*expected, "contended get_or_create"], list(rows))
+        self.assertTrue(all(rows[name]["n"] == 5 for name in live_redis_latency.EXPECTED_ROUND_TRIPS))
+        self.assertGreater(rows["contended get_or_create"]["throughput_ops_s"], 0)
+        self.assertEqual(2 + 1 + 4, len(built), "cold stores, one warm store, four contended instances")
+        self.assertGreater(cleanup(RUN, Inspector(FakeRedis(server))), 0)
+        self.assertEqual({}, server.snapshot())
+
+    def test_probe_refuses_to_run_unless_opted_in(self):
+        for values, message in ((env(flag=None), live_redis.NOT_OPTED_IN), (env(url=PLAIN_URL), live_redis.NOT_TLS)):
+            with self.subTest(message=message):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, values, clear=True), redirect_stdout(out), redirect_stderr(err):
+                    rc = live_redis_latency.main(["--samples", "5"])
+                self.assertEqual(2, rc)
+                self.assertEqual(message + "\n", err.getvalue())
+                self.assertEqual("", out.getvalue())
+
+
 class IsolationTest(unittest.TestCase):
     def test_live_modules_are_outside_test_discovery(self):
         live = sorted(path.name for path in (REPO / "tst").glob("live_*.py"))
-        self.assertIn("live_redis.py", live)
+        self.assertEqual(["live_redis.py", "live_redis_latency.py", "live_redis_store.py"], live)
         for name in live:
             self.assertFalse(fnmatch.fnmatch(name, "test*.py"), name)
 
     def test_importing_the_harness_does_not_import_redis_py(self):
-        code = "import sys, tst.live_redis; print('redis' in sys.modules)"
+        code = "import sys, tst.live_redis, tst.live_redis_latency; print('redis' in sys.modules)"
         environ = {k: v for k, v in os.environ.items() if k not in (FLAG_VAR, URL_VAR)}
         environ["PYTHONPATH"] = os.pathsep.join([str(REPO / "src"), str(REPO)])
         result = subprocess.run(
