@@ -218,9 +218,11 @@ real URLs out of code, shell history and logs.
   does not set `protocol=2`, the switch redis-py suggests, because the adapter
   and its fake are checked only against redis-py's default protocol.
 - **Evidence:** the shared store contract, races and expiry tests run against an
-  in-process fake that models redis-py 8.2.1 reply types and signatures; no
-  real server or multi-process run is part of this repository's evidence. An
-  opt-in live check (next section) exists, but no live run has been recorded.
+  in-process fake that models redis-py 8.2.1 reply types and signatures. The
+  opt-in live check (next section) has been run once against a free Upstash
+  database over TLS, and its 64 tests passed (see "Recorded live run"). No
+  multi-process run is part of this repository's evidence, and live latency
+  was not measured.
 
 ## Optional: live Redis check
 
@@ -232,7 +234,7 @@ test skips unless you opt in. Only `tst/live_redis_store.py` holds live tests,
 and discovery never imports it. The offline tests in
 `tst/test_live_redis_harness.py` import the other two modules (which open no
 connection and do not import redis-py) and check the harness on the fake with
-no network. No live run has been recorded yet.
+no network. One live run is recorded under "Recorded live run" below.
 
 What it runs:
 
@@ -272,7 +274,8 @@ count, not time, so the count does not depend on round-trip time (a few
 fail-closed refusals in the race test can shift it slightly). That is about 9
 full runs a month in the first case and about 6 in the second. Whether Upstash
 bills `MULTI` and `EXEC` was not checked; read the console's real count after
-the first run.
+the first run. The console readings from the recorded run are under "Recorded
+live run"; they do not settle this question.
 
 **Setup (account owner only, in your own terminal).** Never paste the URL or
 password into a chat, file, issue, commit or screenshot.
@@ -327,6 +330,29 @@ Cleanup never touches any other prefix. `python -m tst.live_redis sweep` lists
 keys left under any `dlpv21-*` run prefix by a killed run. `--delete` removes
 only prefixes whose UTC stamp is at least 60 minutes old
 (`--min-age-minutes N` changes this), so a run in progress is kept.
+
+**Recorded live run.** The account owner ran the live test module once, at
+commit `9627b69`, against a free Upstash database over TLS, and
+shared only the printed summary.
+
+- Command: `PYTHONPATH=src:. python -m unittest -v tst.live_redis_store` (the
+  second line of setup step 3), using a virtual environment with redis-py
+  installed. The Python and redis-py versions were not recorded with the
+  result.
+- Result: `Ran 64 tests in 288.430s`, then `OK`. Because the run passed, the
+  module teardown also found no keys left under that run's own prefixes.
+- Race counts: `M4: 1177 calls, 23 fail-closed refusals, 40 deletes, 331
+  tokens`. The 1,177 successful calls plus 23 refusals make up the fixed 4 x
+  300 writer calls, and no token was bound to two values.
+- Console: the Upstash console showed about 55K commands for the month after
+  the run, and about 64K when read again later. No further live command was
+  intentionally run between the two readings, and what caused the increase of
+  about 8.8K is not known. The console count is a monthly total, so it does
+  not isolate this run or show whether `MULTI` and `EXEC` are billed.
+- Not run: the latency probe (`--samples 200`) and the final list-only
+  `sweep` were deferred by the owner's choice to finish the build. There are
+  no live latency numbers, and keys under other `dlpv21-*` prefixes were not
+  checked after the run.
 
 ## Acceptance coverage
 

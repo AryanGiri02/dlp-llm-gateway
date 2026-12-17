@@ -107,9 +107,13 @@ problem.
   happens at process exit. The in-memory store has no inactivity expiry and
   keeps used scope tags for its lifetime; the optional Redis store can expire
   idle scopes (`idle_ttl_ms`).
-- **The Redis evidence is fake-only.** Its contract, race and expiry tests run
-  against an in-process fake; no real server or multi-process proof has been
-  run. The opt-in live check described below has not been run yet.
+- **Most Redis evidence comes from a fake.** Its contract, race and expiry
+  tests run against an in-process fake. The opt-in live check described below
+  has been run once, at commit `9627b69`, against a free Upstash database over
+  TLS: its 64 tests passed, including the TLS settings, wrong-password secrecy,
+  races between separate instances in one process and idle expiry (README,
+  "Recorded live run"). No multi-process or other-provider run has been done,
+  and live latency was not measured.
 - **Redis can refuse a write during a delete-and-recreate race.** If another
   instance deletes a session and then writes anything into it again (any value)
   between a `get_or_create` call's first read and its token check, that call
