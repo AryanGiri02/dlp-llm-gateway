@@ -1,36 +1,52 @@
 """TokenStore adapter for a Redis-compatible server (Redis, Valkey).
 
-The client is injected: any object with redis-py's hget, hsetnx, hincrby,
-hgetall, hdel, delete and sadd methods (redis.Redis, or a test double).
-redis-py is imported only by from_url, so the core package and its tests need
-no dependency and no network.
+The client is injected: any object with redis-py's hget, hincrby, hdel,
+delete, sadd and pipeline methods (redis.Redis, or a test double); the
+transaction pipeline must offer hget, hsetnx, hgetall and pexpire. redis-py is
+imported only by from_url, so the core package and its tests need no
+dependency and no network.
 
 Layout (prefix defaults to "dlpgw"; <ns> is a SHA-256 digest of the scope):
-* <prefix>:s:<ns>:meta  hash: "scope" -> canonical scope, "tag" -> tag
-* <prefix>:s:<ns>:v     hash: digest(ns, category, value) -> token
-* <prefix>:s:<ns>:t     hash: token -> raw value
-* <prefix>:c:<tag>      hash: "<CATEGORY>" -> counter (never deleted)
-* <prefix>:tags         set of every tag ever issued (never reused)
+* <prefix>:s:<ns>   hash: "scope" -> canonical scope, "tag" -> tag,
+                     "v:<digest(ns, category, value)>" -> token,
+                     "t:<token>" -> raw value
+* <prefix>:c:<tag>  hash: "<CATEGORY>" -> counter (never expired or deleted)
+* <prefix>:tags     set of every tag ever issued (never expired or deleted)
 Key names and hash fields hold digests, categories and tokens only; raw
 values and scope ids appear only as hash values. Every read checks the stored
 canonical scope (and the token's value and category for a value hit), so a
-digest collision fails closed instead of mixing scopes or values.
+digest collision fails closed instead of mixing scopes or values. The
+permanent keys cost roughly 100-200 bytes per session, forever.
 
-Atomicity: an instance lock serializes callers in this process, so a single
-instance gives the same guarantees as InMemoryTokenStore. Across instances
-(processes), atomic HSETNX/HINCRBY/SADD decide every race:
-* the scope tag is reserved with SADD (global uniqueness) and claimed with
-  HSETNX; a loser adopts the winner's tag;
-* a new token takes HINCRBY's counter, is written to the token hash first,
-  then claimed with HSETNX on the value hash; a loser deletes its own token
-  and returns the winner's. The same value therefore always gets one token,
-  and a lost race leaves a harmless gap in that category's counter.
-* delete_scope removes only the scope keys. A tag is never reused and its
-  counter only grows, so every token string is minted at most once: a write
-  racing a delete cannot re-bind an old placeholder to another value.
-No TTL yet. The adapter never logs and never retries a command; any client,
-reply or decoding failure raises a fixed-text TokenStoreError from None, so no
-URL, host, password, command, key, token or value is exposed.
+Atomicity: an instance lock serializes callers in this process. Every read or
+write of a scope key is one MULTI/EXEC transaction (pipeline(transaction=True));
+the permanent keys are touched only by single atomic commands outside it:
+* a new scope tag is reserved with SADD (global uniqueness) and claimed with
+  HSETNX in an EXEC that reads it back; a loser adopts the winner's tag;
+* a new token takes HINCRBY on <prefix>:c:<tag>, then one EXEC writes
+  "t:<token>" and claims "v:<digest>" with HSETNX and reads all back; a loser
+  deletes its own "t:" field and returns the verified winner. The two fields
+  are therefore always written together, the same value always gets one
+  token, and a lost race leaves a harmless counter gap.
+* A tag is never reused and its counter only grows, so every token string is
+  minted at most once: a write racing a delete or expiry cannot re-bind an old
+  placeholder. A writer that read the tag before the scope vanished may carry
+  that tag into the scope's next lifetime; its old tokens stay dead.
+
+Inactivity expiry (idle_ttl_ms, off by default): each transaction starts with
+PEXPIRE, so an existing key cannot expire inside it, and every write
+transaction also ends with PEXPIRE, so a key it just created gets an expiry
+in the same EXEC. Only those write transactions can create a scope key, so
+with expiry on no scope key exists without one. get_or_create, resolve and
+known_values refresh; delete_scope never refreshes or recreates. All
+instances sharing a server must use the same idle_ttl_ms.
+
+The adapter never logs and has no retry loop; any client, reply or decoding
+failure raises a fixed-text TokenStoreError from None, so no URL, host,
+password, command, key, token or value is exposed. redis-py's own client may
+re-send a command or a whole EXEC after a connection error; every step here is
+safe to re-send (a re-sent HINCRBY only leaves a counter gap, and the write
+EXEC verifies by read-back rather than by HSETNX's reply).
 """
 
 from __future__ import annotations
@@ -54,11 +70,17 @@ from dlp_gateway.store import (
 
 __all__ = ["RedisTokenStore"]
 
-CLIENT_METHODS = ("hget", "hsetnx", "hincrby", "hgetall", "hdel", "delete", "sadd")
+CLIENT_METHODS = ("hget", "hincrby", "hdel", "delete", "sadd", "pipeline")
+PIPELINE_METHODS = ("hget", "hsetnx", "hgetall", "pexpire")
+MIN_IDLE_TTL_MS = 1_000
+MAX_IDLE_TTL_MS = 2_592_000_000  # 30 days
 _PREFIX = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _UNAVAILABLE = "token store unavailable"
 _BAD_REPLY = "token store: unexpected reply"
 _INTEGRITY = "token store integrity check failed"
+# Queued PEXPIRE markers: a refresh may find no key; an ensure must succeed.
+_REFRESH = "pexpire?"
+_ENSURE = "pexpire!"
 
 
 def _digest(domain: str, *parts: str) -> str:
@@ -100,6 +122,7 @@ class RedisTokenStore:
         *,
         key_prefix: str = "dlpgw",
         tag_factory: Callable[[], str] = _random_tag,
+        idle_ttl_ms: int | None = None,
     ) -> None:
         if not all(callable(getattr(client, name, None)) for name in CLIENT_METHODS):
             raise TokenStoreError("redis store: invalid client")
@@ -107,9 +130,16 @@ class RedisTokenStore:
             raise TokenStoreError("redis store: invalid key prefix")
         if not callable(tag_factory):
             raise TokenStoreError("redis store: invalid tag factory")
+        if idle_ttl_ms is not None and not (
+            isinstance(idle_ttl_ms, int)
+            and not isinstance(idle_ttl_ms, bool)
+            and MIN_IDLE_TTL_MS <= idle_ttl_ms <= MAX_IDLE_TTL_MS
+        ):
+            raise TokenStoreError("redis store: invalid idle ttl")
         self._client = client
         self._prefix = key_prefix
         self._tag_factory = tag_factory
+        self._idle_ttl_ms = idle_ttl_ms
         self._lock = threading.Lock()
 
     def __repr__(self) -> str:
@@ -121,6 +151,7 @@ class RedisTokenStore:
 
         No connection is opened here; the first command connects. The URL (and
         any password in it) is passed to redis-py and never kept or shown.
+        Options (key_prefix, tag_factory, idle_ttl_ms) go to the constructor.
         """
         try:
             import redis
@@ -143,62 +174,63 @@ class RedisTokenStore:
         if not isinstance(value, str) or not value:
             raise TokenStoreError("value: expected a non-empty string")
         with self._lock:
-            keys = self._keys(scope)
-            self._claim_scope(scope, keys)
-            tag = self._tag(scope, keys)
-            field = _digest("value", keys["ns"], category, value)
-            existing = _text(self._call("hget", keys["v"], field))
+            key, ns = self._key(scope)
+            canonical = _canonical(scope)
+            field = "v:" + _digest("value", ns, category, value)
+            stored, tag, existing = self._exec(
+                [*self._expiry(key), ("hget", key, "scope"), ("hget", key, "tag"), ("hget", key, field)]
+            )
+            stored = _text(stored)
+            if stored is not None and stored != canonical:
+                raise TokenStoreError(_INTEGRITY)
+            existing = _text(existing)
             if existing is not None:
-                return self._verified(keys, existing, category, value)
-            # Counters live per tag, outside the deletable scope keys, so a writer
-            # that read the tag before a delete_scope can only mint an unused token.
+                found = self._hit(key, canonical, existing, category, value)
+                if found is not None:
+                    return found
+                # The scope vanished (deleted or expired) after our read: mint anew.
+            tag = _text(tag)
+            tag = self._checked_tag(tag) if tag is not None else self._new_tag(scope, key, canonical)
             counter = _integer(self._call("hincrby", f"{self._prefix}:c:{tag}", category, 1))
             if counter < 1:
                 raise TokenStoreError(_BAD_REPLY)
             token = f"[{category}_{counter}_{tag}]"
-            # Token -> value first, so any reader that finds the value claim
-            # below can already resolve the token.
-            if _integer(self._call("hsetnx", keys["t"], token, value)) != 1:
-                raise TokenStoreError(_INTEGRITY)
-            if _integer(self._call("hsetnx", keys["v"], field, token)) == 1:
-                return token
-            # Another instance claimed this value first: drop our token, use theirs.
-            self._call("hdel", keys["t"], token)
-            winner = _text(self._call("hget", keys["v"], field))
-            if winner is None:
-                raise TokenStoreError(_INTEGRITY)
-            return self._verified(keys, winner, category, value)
+            return self._write(key, canonical, field, token, category, value, tag)
 
     def resolve(self, scope: TokenScope, token: object) -> str | None:
         _check_scope(scope)
         if not isinstance(token, str) or not TOKEN_PATTERN.fullmatch(token):
             return None
         with self._lock:
-            keys = self._keys(scope)
-            if not self._scope_exists(scope, keys):
+            key, _ = self._key(scope)
+            stored, value = self._exec([*self._expiry(key), ("hget", key, "scope"), ("hget", key, f"t:{token}")])
+            if not self._owns(stored, _canonical(scope)):
                 return None
-            return _text(self._call("hget", keys["t"], token))
+            return _text(value)
 
     def delete_scope(self, scope: TokenScope) -> None:
         _check_scope(scope)
         with self._lock:
-            keys = self._keys(scope)
+            key, _ = self._key(scope)
             # Refuse to delete another scope's data on a namespace collision.
-            self._scope_exists(scope, keys)
-            self._call("delete", keys["meta"], keys["v"], keys["t"])
+            self._owns(self._call("hget", key, "scope"), _canonical(scope))
+            self._call("delete", key)
 
     def known_values(self, scope: TokenScope) -> tuple[tuple[str, str], ...]:
         _check_scope(scope)
         with self._lock:
-            keys = self._keys(scope)
-            if not self._scope_exists(scope, keys):
+            key, _ = self._key(scope)
+            stored, fields = self._exec([*self._expiry(key), ("hget", key, "scope"), ("hgetall", key)])
+            if not self._owns(stored, _canonical(scope)):
                 return ()
-            reply = self._call("hgetall", keys["t"])
-            if not isinstance(reply, dict):
+            if not isinstance(fields, dict):
                 raise TokenStoreError(_BAD_REPLY)
             pairs = set()
-            for raw_token, raw_value in reply.items():
-                match = TOKEN_PATTERN.fullmatch(_text(raw_token) or "")
+            for raw_field, raw_value in fields.items():
+                name = _text(raw_field) or ""
+                if not name.startswith("t:"):
+                    continue
+                match = TOKEN_PATTERN.fullmatch(name[2:])
                 value = _text(raw_value)
                 if match is None or not value:
                     raise TokenStoreError(_BAD_REPLY)
@@ -213,27 +245,45 @@ class RedisTokenStore:
         except Exception:
             raise TokenStoreError(_UNAVAILABLE) from None
 
-    def _keys(self, scope: TokenScope) -> dict[str, str]:
-        ns = _digest("scope", scope.tenant_id, scope.session_id)
-        base = f"{self._prefix}:s:{ns}"
-        return {"ns": ns, "meta": f"{base}:meta", "v": f"{base}:v", "t": f"{base}:t"}
+    def _expiry(self, key: str, *, ensure: bool = False) -> list[tuple[object, ...]]:
+        if self._idle_ttl_ms is None:
+            return []
+        return [(_ENSURE if ensure else _REFRESH, key, self._idle_ttl_ms)]
 
-    def _scope_exists(self, scope: TokenScope, keys: dict[str, str]) -> bool:
-        stored = _text(self._call("hget", keys["meta"], "scope"))
+    def _exec(self, commands: list[tuple[object, ...]]) -> list[object]:
+        """Run commands as one MULTI/EXEC; return the non-PEXPIRE replies in order."""
+        try:
+            with self._client.pipeline(transaction=True) as pipe:
+                for name, *args in commands:
+                    getattr(pipe, "pexpire" if name in (_REFRESH, _ENSURE) else name)(*args)
+                replies = pipe.execute()
+        except Exception:
+            raise TokenStoreError(_UNAVAILABLE) from None
+        if not isinstance(replies, list) or len(replies) != len(commands):
+            raise TokenStoreError(_BAD_REPLY)
+        results = []
+        for (name, *_), reply in zip(commands, replies):
+            if name in (_REFRESH, _ENSURE):
+                if not isinstance(reply, bool) or (name == _ENSURE and reply is not True):
+                    raise TokenStoreError(_BAD_REPLY)
+            else:
+                results.append(reply)
+        return results
+
+    def _key(self, scope: TokenScope) -> tuple[str, str]:
+        ns = _digest("scope", scope.tenant_id, scope.session_id)
+        return f"{self._prefix}:s:{ns}", ns
+
+    def _owns(self, stored: object, canonical: str) -> bool:
+        """False if the scope key is absent; fail closed if it holds another scope."""
+        stored = _text(stored)
         if stored is None:
             return False
-        if stored != _canonical(scope):
+        if stored != canonical:
             raise TokenStoreError(_INTEGRITY)
         return True
 
-    def _claim_scope(self, scope: TokenScope, keys: dict[str, str]) -> None:
-        if _integer(self._call("hsetnx", keys["meta"], "scope", _canonical(scope))) == 0:
-            self._scope_exists(scope, keys)
-
-    def _tag(self, scope: TokenScope, keys: dict[str, str]) -> str:
-        existing = _text(self._call("hget", keys["meta"], "tag"))
-        if existing is not None:
-            return self._checked_tag(existing)
+    def _new_tag(self, scope: TokenScope, key: str, canonical: str) -> str:
         for _ in range(_MAX_TAG_ATTEMPTS):
             candidate = self._tag_factory()
             if not (
@@ -246,24 +296,72 @@ class RedisTokenStore:
                 continue
             if _integer(self._call("sadd", f"{self._prefix}:tags", candidate)) != 1:
                 continue  # issued before, to some scope: never reuse
-            if _integer(self._call("hsetnx", keys["meta"], "tag", candidate)) == 1:
-                return candidate
-            winner = _text(self._call("hget", keys["meta"], "tag"))
-            if winner is None:
+            claimed_scope, claimed_tag, stored, tag = self._exec(
+                [
+                    *self._expiry(key),
+                    ("hsetnx", key, "scope", canonical),
+                    ("hsetnx", key, "tag", candidate),
+                    *self._expiry(key, ensure=True),
+                    ("hget", key, "scope"),
+                    ("hget", key, "tag"),
+                ]
+            )
+            _integer(claimed_scope)
+            _integer(claimed_tag)
+            if not self._owns(stored, canonical):
                 raise TokenStoreError(_INTEGRITY)
-            return self._checked_tag(winner)
+            tag = _text(tag)
+            if tag is None:
+                raise TokenStoreError(_INTEGRITY)
+            return self._checked_tag(tag)  # ours, or the winner's (ours is burned)
         raise TokenStoreError("scope tag: could not allocate a valid unique tag")
+
+    def _write(self, key: str, canonical: str, field: str, token: str, category: str, value: str, tag: str) -> str:
+        replies = self._exec(
+            [
+                *self._expiry(key),
+                ("hsetnx", key, "scope", canonical),
+                ("hsetnx", key, "tag", tag),
+                ("hsetnx", key, f"t:{token}", value),
+                ("hsetnx", key, field, token),
+                *self._expiry(key, ensure=True),
+                ("hget", key, "scope"),
+                ("hget", key, f"t:{token}"),
+                ("hget", key, field),
+            ]
+        )
+        for claimed in replies[:4]:
+            _integer(claimed)
+        stored, mapped, winner = (_text(reply) for reply in replies[4:])
+        if stored != canonical:
+            # Another scope holds this key: remove only what this call wrote.
+            self._call("hdel", key, f"t:{token}", *([field] if winner == token else []))
+            raise TokenStoreError(_INTEGRITY)
+        # Verified by read-back, not by HSETNX's reply, so a re-sent EXEC is safe.
+        if mapped != value or winner is None:
+            raise TokenStoreError(_INTEGRITY)
+        if winner == token:
+            return token
+        # Another instance claimed this value first: drop our token, use theirs.
+        self._call("hdel", key, f"t:{token}")
+        found = self._hit(key, canonical, winner, category, value)
+        if found is None:
+            raise TokenStoreError(_INTEGRITY)
+        return found
+
+    def _hit(self, key: str, canonical: str, token: str, category: str, value: str) -> str | None:
+        """Verify a value-field hit maps back to value; None if the scope vanished."""
+        match = TOKEN_PATTERN.fullmatch(token)
+        if match is None or match.group("category") != category:
+            raise TokenStoreError(_INTEGRITY)
+        stored, mapped = self._exec([*self._expiry(key), ("hget", key, "scope"), ("hget", key, f"t:{token}")])
+        if not self._owns(stored, canonical):
+            return None
+        if _text(mapped) != value:
+            raise TokenStoreError(_INTEGRITY)
+        return token
 
     def _checked_tag(self, tag: str) -> str:
         if not _TAG_PATTERN.fullmatch(tag):
             raise TokenStoreError(_INTEGRITY)
         return tag
-
-    def _verified(self, keys: dict[str, str], token: str, category: str, value: str) -> str:
-        """Return a value-hash hit only if its token really maps back to value."""
-        match = TOKEN_PATTERN.fullmatch(token)
-        if match is None or match.group("category") != category:
-            raise TokenStoreError(_INTEGRITY)
-        if _text(self._call("hget", keys["t"], token)) != value:
-            raise TokenStoreError(_INTEGRITY)
-        return token
