@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from dlp_gateway.contracts import to_plain
-from dlp_gateway.detector import CompositeDetector, DetectionResult, PatternDetector, PresidioDetector
+from dlp_gateway.detector import CompositeDetector, ContactNameDetector, DetectionResult, PatternDetector, PresidioDetector
 from dlp_gateway.gateway import GatewayError, gateway
 from dlp_gateway.policy import FieldPolicy, ToolContract
 from dlp_gateway.store import TOKEN_PATTERN, InMemoryTokenStore, TokenScope, find_tokens
@@ -716,6 +716,38 @@ class FreeTextGatewayTest(_GatewayTestCase):
         self.wrap(model, detector=MissesEverything())([{"role": "user", "content": f"Who is {NAME}?"}], TOOLS, {**CTX, "tenant_id": "tenant-other"})
         self.assertIn(NAME, model.received[0][0])
 
+    def test_first_mention_contact_names_are_protected_across_turns(self):
+        class MissesNames:
+            def analyze(self, text, language, entities, score_threshold):
+                return []
+
+        detector = CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector(MissesNames()))
+        pdf_text = "Add a contact with new person for Quinlan Vexmoor as emergency contact"
+        model = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model, detector=detector)([{"role": "user", "content": pdf_text}], TOOLS, CTX)
+        sent = json.loads(model.received[0][0])[0]["content"]
+        self.assertRegex(sent, r"^Add a contact with new person for \[NAME_1_\w{6}\] as emergency contact$")
+        token = find_tokens(sent)[0]
+        later = [
+            {"role": "user", "content": pdf_text},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "Did Quinlan Vexmoor get notified? Also please make Avery Example my emergency contact."},
+        ]
+        model2 = _FakeModel(lambda m: {"content": "ok"})
+        self.wrap(model2, detector=detector)(later, TOOLS, {**CTX, "run_id": "run-2"})
+        seen = model2.received[0][0]
+        for raw in ("Quinlan Vexmoor", "Avery Example"):
+            self.assertNotIn(raw, seen)
+            self.assertNotIn(raw, self.trace_text())
+        sent = json.loads(seen)
+        self.assertIn(token, sent[0]["content"])
+        self.assertTrue(sent[2]["content"].startswith(f"Did {token} get notified?"))
+        unchanged = _FakeModel(lambda m: {"content": "ok"})
+        before = len(self.sink.events())
+        self.wrap(unchanged, detector=detector)([{"role": "user", "content": "Please make my manager my emergency contact."}], TOOLS, {**CTX, "session_id": "session-9"})
+        self.assertEqual('[{"role": "user", "content": "Please make my manager my emergency contact."}]', unchanged.received[0][0])
+        self.assertEqual(before, len(self.sink.events()))
+
     def test_invalid_detector_is_a_configuration_error(self):
         self.assert_gateway_error(lambda: self.wrap(_FakeModel(lambda m: {}), detector=object()), "invalid gateway configuration")
         with self.assertRaises(TypeError):
@@ -761,6 +793,19 @@ class RealPresidioGatewaySmokeTest(_GatewayTestCase):
             self.assertIn(kept, seen)
         categories = {TOKEN_PATTERN.fullmatch(t).group("category") for t in find_tokens(seen)}
         self.assertEqual({"NAME", "EMAIL", "PHONE", "SYS_ID"}, categories)
+
+    def test_pdf_f1_frame_first_mention_with_real_presidio(self):
+        detector = CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector.from_spacy_model())
+        for text, name in (
+            ("Add a contact with new person for Blake Sample as emergency contact", "Blake Sample"),
+            ("Please make Avery Example my emergency contact.", "Avery Example"),
+        ):
+            with self.subTest(text=text):
+                model = _FakeModel(lambda m: {"content": "ok"})
+                self.wrap(model, detector=detector)([{"role": "user", "content": text}], TOOLS, {**CTX, "session_id": "s-" + name.split()[0].lower()})
+                self.assertNotIn(name, model.received[0][0])
+                self.assertNotIn(name, self.trace_text())
+                self.assertIn("emergency contact", model.received[0][0])
 
     def test_known_value_missed_by_presidio_is_reused(self):
         detector = CompositeDetector(PatternDetector(), PresidioDetector.from_spacy_model())

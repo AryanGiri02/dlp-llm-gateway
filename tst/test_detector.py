@@ -10,6 +10,7 @@ from unittest import mock
 from dlp_gateway.detector import (
     DEFAULT_ENTITY_CATEGORIES,
     CompositeDetector,
+    ContactNameDetector,
     PatternDetector,
     Detection,
     DetectionResult,
@@ -240,6 +241,59 @@ class PatternDetectorTest(unittest.TestCase):
             PatternDetector().detect(None)
 
 
+PDF_FRAME = "Add a contact with new person for {} as emergency contact"
+MAKE_FRAME = "Please make {} my emergency contact."
+
+
+class ContactNameDetectorTest(unittest.TestCase):
+    def names(self, text):
+        return [text[d.start : d.end] for d in ContactNameDetector().detect(text).detections]
+
+    def test_names_in_contact_slots_are_found(self):
+        for name in ("Blake Sample", "Quinlan Vexmoor", "Avery Example", "Mary-Jane O'Neil", "Ana María Cruz", "Łukasz Żółć", "Zyx Quorvath Ölmsted"):
+            for frame in (PDF_FRAME, MAKE_FRAME, "Please set {} as my emergency contact.", "Set my emergency contact to {}.", "Emergency contact: {}", "Use {} as the new contact"):
+                text = frame.format(name)
+                with self.subTest(text=text):
+                    self.assertEqual([name], self.names(text))
+
+    def test_text_outside_a_contact_slot_or_not_name_shaped_is_ignored(self):
+        for text in (
+            "Please make my manager my emergency contact.",
+            PDF_FRAME.format("my manager"),
+            PDF_FRAME.format("HR Ops"),
+            PDF_FRAME.format("Blake"),
+            PDF_FRAME.format("Blake Sample Junior Senior Extra"),
+            PDF_FRAME.format("blake sample"),
+            PDF_FRAME.format("[NAME_1_AAAAAA]"),
+            MAKE_FRAME.format("The Team"),
+            "Blake Sample joined the Platform Team today.",
+            "Set the Platform Team budget for Q4.",
+            "Make Blake Sample and Avery Example contacts.",
+            "Add Blake Sample to the payroll list.",
+            "Contact Blake Sample about the invoice.",
+            "How many open tickets are there?",
+            "",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual([], self.names(text))
+
+    def test_offsets_and_safety(self):
+        text = "Hi! " + PDF_FRAME.format("Blake Sample") + ". Then " + MAKE_FRAME.format("Avery Example")
+        result = ContactNameDetector().detect(text)
+        self.assertEqual(["Blake Sample", "Avery Example"], [text[d.start : d.end] for d in result.detections])
+        self.assertEqual({"NAME"}, {d.category for d in result.detections})
+        self.assertNotIn("Blake", repr(result) + repr(ContactNameDetector()))
+        self.assertIsInstance(ContactNameDetector(), Detector)
+        with self.assertRaises(DetectorError):
+            ContactNameDetector().detect(None)
+
+    def test_composes_with_presidio_spans(self):
+        text = MAKE_FRAME.format("Blake Sample")
+        wide = PresidioDetector(_FakeAnalyzer([_hit("PERSON", *_find(text, "make Blake Sample"))]))
+        result = CompositeDetector(PatternDetector(), ContactNameDetector(), wide).detect(text)
+        self.assertEqual((Detection(*_find(text, "make Blake Sample"), "NAME"),), result.detections)
+
+
 class CompositeDetectorTest(unittest.TestCase):
     def test_merges_patterns_and_presidio_without_overlap(self):
         text = "Ask Avery Example at avery.example@hr.test"
@@ -432,6 +486,20 @@ class PresidioSmokeTest(unittest.TestCase):
         recognizer) before claiming free-text email coverage for .test data.
         """
         self.assertNotIn("EMAIL", {category for category, _ in self.found("email avery.example@hr.test now")})
+
+    def test_contact_slot_names_missed_by_presidio_are_covered(self):
+        """Pins the measured Presidio miss and that ContactNameDetector closes it."""
+        combined = CompositeDetector(PatternDetector(), ContactNameDetector(), self.detector)
+        measured_misses = [PDF_FRAME.format(n) for n in ("Blake Sample", "Avery Example", "Quinlan Vexmoor")]
+        measured_misses += [MAKE_FRAME.format(n) for n in ("Blake Sample", "Avery Example")]
+        for text in measured_misses:
+            name = next(n for n in ("Blake Sample", "Avery Example", "Quinlan Vexmoor") if n in text)
+            with self.subTest(text=text):
+                self.assertNotIn(("NAME", name), self.found(text))
+                found = {(d.category, text[d.start : d.end]) for d in combined.detect(text).detections}
+                self.assertIn(("NAME", name), found)
+        control = "Please make my manager my emergency contact."
+        self.assertEqual((), combined.detect(control).detections)
 
     def test_measured_gaps_still_hold(self):
         """Pins KNOWN_GAPS so a Presidio upgrade that changes them is noticed."""

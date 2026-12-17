@@ -24,8 +24,9 @@ no network call at runtime and no real personal data anywhere in this repository
   same token, and different values get different tokens. The random tag makes
   another scope's placeholder unresolvable.
 - **Free-text protection (V1).** With a detector, system, user and assistant text
-  and plain-text tool results are scanned by local regex patterns and Microsoft
-  Presidio, and values the session has already tokenized are found again exactly.
+  and plain-text tool results are scanned by local regex patterns, a local rule
+  for names placed in an emergency-contact slot, and Microsoft Presidio; values
+  the session has already tokenized are found again exactly.
 - **Rehydration before the action.** Placeholders in the model's tool calls are
   replaced with real values only after the response has been traced, and only
   from the caller's own scope. One unknown or foreign placeholder rejects the call.
@@ -94,12 +95,13 @@ prints: what you typed, the protected model input, the tokenized tool call,
 what the local fake HR tool received (real values, labelled as the local
 boundary), the safe trace, the status from the tool result, and a leak check.
 It never prints token mappings or the over-fetched hidden fields. On `exit` it
-deletes the session's token mappings.
+deletes the session's token mappings. If a value ever got through, the leak
+check prints `FAIL` and the demo exits with code 1.
 
 ## Using the gateway
 
 ```python
-from dlp_gateway.detector import CompositeDetector, PatternDetector, PresidioDetector
+from dlp_gateway.detector import CompositeDetector, ContactNameDetector, PatternDetector, PresidioDetector
 from dlp_gateway.gateway import gateway
 from dlp_gateway.policy import FieldPolicy, ToolContract
 from dlp_gateway.store import InMemoryTokenStore
@@ -108,7 +110,7 @@ from dlp_gateway.trace import InMemoryTraceSink
 policy = FieldPolicy.from_config(policy_config, ToolContract.from_config(contract_config))
 wrapped = gateway(
     model_call, policy, InMemoryTokenStore(), InMemoryTraceSink(),
-    detector=CompositeDetector(PatternDetector(), PresidioDetector.from_spacy_model()),
+    detector=CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector.from_spacy_model()),
 )
 response = wrapped(messages, tools, {"tenant_id": "t1", "session_id": "s1", "run_id": "run-1"})
 ```

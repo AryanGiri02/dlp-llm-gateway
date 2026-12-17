@@ -1,7 +1,7 @@
 {
   "source": "PDF page 2 fixtures F1-F7 and page 1 acceptance criteria AC1-AC8",
   "fixtures": {
-    "F1": {"title": "Free-text carryover", "expect": "Name tokenized; intent unchanged", "tests": ["test_f1_free_text_carryover", "test_f1_free_text_carryover_real_presidio"]},
+    "F1": {"title": "Free-text carryover", "expect": "Name tokenized; intent unchanged", "tests": ["test_f1_free_text_carryover", "test_f1_free_text_carryover_pdf_sentence", "test_f1_free_text_carryover_real_presidio"]},
     "F2": {"title": "Structural over-fetch", "expect": "Each field gets its policy; no raw sensitive value reaches the model", "tests": ["test_f2_structural_over_fetch"]},
     "F3": {"title": "No PII", "expect": "Payload unchanged; nothing logged", "tests": ["test_f3_no_pii"]},
     "F4": {"title": "Two people, same type, one repeated", "expect": "Two distinct tokens; each rehydrates to the right person", "tests": ["test_f4_two_people_same_type_one_repeated"]},

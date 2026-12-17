@@ -25,7 +25,7 @@ with the right methods can replace it:
 | `protection` | Walks one structured payload and applies strip / tokenize / allow to primitive leaves only |
 | `store` | Tenant + session scoped two-way token maps, per-category counters, random per-scope tags, `known_values` |
 | `free_text` | Known-value sweep, detector call and right-to-left replacement for free text |
-| `detector` | Detector Protocol, local regex patterns, Presidio adapter, composite merge, `KNOWN_GAPS` |
+| `detector` | Detector Protocol, local regex patterns, contact-slot name rule, Presidio adapter, composite merge, `KNOWN_GAPS` |
 | `rehydration` | Strict, all-or-nothing restoration of real values in tool calls |
 | `trace` | Immutable trace events, sink Protocol, recorder |
 | `gateway` | The wrapper that orders all of the above |
@@ -78,7 +78,9 @@ There are no retries.
   foreign or malformed placeholders reject the call. JSON-string arguments are
   parsed with duplicate-key rejection and serialized back.
 - **Free text is best effort.** Patterns cover formats Presidio misses (any email
-  including `.test`, `+1-555-####`, `000-##-####`, `E-####`). The known-value
+  including `.test`, `+1-555-####`, `000-##-####`, `E-####`), and
+  `ContactNameDetector` covers capitalized 2-4 word names in an emergency-contact
+  slot, where Presidio's statistical NER is unreliable. The known-value
   sweep catches names the session has already seen even when Presidio misses
   them. No name directory and no LLM-based detection.
 - **The agent is unaware.** The stand-in agent takes any `model_call(messages,

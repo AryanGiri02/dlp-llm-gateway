@@ -33,7 +33,14 @@ from dlp_gateway.agent import (
     scripted_model,
 )
 from dlp_gateway.contracts import to_plain
-from dlp_gateway.detector import CompositeDetector, Detector, DetectorError, PatternDetector, PresidioDetector
+from dlp_gateway.detector import (
+    CompositeDetector,
+    ContactNameDetector,
+    Detector,
+    DetectorError,
+    PatternDetector,
+    PresidioDetector,
+)
 from dlp_gateway.gateway import gateway
 from dlp_gateway.policy import FieldPolicy, ToolContract
 from dlp_gateway.store import InMemoryTokenStore, TokenScope, TokenStore, find_tokens
@@ -104,8 +111,8 @@ _UNAVAILABLE = (
 
 
 def default_detector() -> Detector:
-    """Local patterns plus the hardened, offline Presidio engine."""
-    return CompositeDetector(PatternDetector(), PresidioDetector.from_spacy_model())
+    """Local patterns, the contact-slot name rule and the offline Presidio engine."""
+    return CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector.from_spacy_model())
 
 
 class _ObservedModel:

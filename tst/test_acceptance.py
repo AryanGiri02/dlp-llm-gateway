@@ -23,7 +23,7 @@ from unittest import mock
 
 from dlp_gateway.agent import TOOL_SCHEMAS, AgentError, FakeHRRepository, FakeHRTools, StandInAgent, scripted_model
 from dlp_gateway.contracts import to_plain
-from dlp_gateway.detector import CompositeDetector, PatternDetector, PresidioDetector
+from dlp_gateway.detector import CompositeDetector, ContactNameDetector, PatternDetector, PresidioDetector
 from dlp_gateway.gateway import GatewayError, gateway
 from dlp_gateway.policy import FieldPolicy, ToolContract
 from dlp_gateway.store import TOKEN_PATTERN, InMemoryTokenStore, TokenScope, find_tokens
@@ -220,6 +220,33 @@ class PdfFixtureTest(_AcceptanceCase):
         self.assertEqual({"NAME": 1}, dict(request.category_counts))
         self.assertEqual({"content": "Noted.", "tool_calls": []}, result)
 
+    def test_f1_free_text_carryover_pdf_sentence(self):
+        """PDF F1 Free-text carryover, using the PDF's own sentence: name tokenized; intent unchanged.
+
+        The NER here finds nothing, so the contact-slot rule alone must protect
+        a name the session has never seen.
+        """
+
+        class NoNames:
+            def analyze(self, text, language, entities, score_threshold):
+                return []
+
+        detector = CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector(NoNames()))
+        for text, name in (
+            ("Add a contact with new person for Quinlan Vexmoor as emergency contact", "Quinlan Vexmoor"),
+            ("Please make Marisol Tenbrook my emergency contact.", "Marisol Tenbrook"),
+        ):
+            with self.subTest(text=text):
+                stack = _Stack(lambda m, t: {"content": "Noted."}, detector=detector)
+                with _Observed() as seen:
+                    stack([{"role": "user", "content": text}])
+                sent = json.loads(stack.model.inputs[0])[0]["content"]
+                token = find_tokens(sent)
+                self.assertEqual(1, len(token))
+                self.assertEqual(text.replace(name, token[0]), sent)
+                self.assertEqual(name, stack.store.resolve(stack.scope, token[0]))
+                self.assert_no_values((name, *name.split()), *stack.model.inputs, stack.trace_text(), seen.text())
+
     @unittest.skipUnless(importlib.util.find_spec("presidio_analyzer"), "presidio-analyzer not installed")
     def test_f1_free_text_carryover_real_presidio(self):
         """PDF F1 Free-text carryover with the real local Presidio engine (network blocked)."""
@@ -230,14 +257,30 @@ class PdfFixtureTest(_AcceptanceCase):
             raise OSError("network blocked")
 
         with _Observed() as seen, mock.patch.object(socket.socket, "connect", blocked):
-            detector = CompositeDetector(PatternDetector(), PresidioDetector.from_spacy_model())
+            detector = CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector.from_spacy_model())
             stack = _Stack(lambda m, t: {"content": "Noted."}, detector=detector)
             stack([{"role": "user", "content": text}])
+            pdf = [
+                ("Add a contact with new person for Blake Sample as emergency contact", "Blake Sample"),
+                ("Add a contact with new person for Quinlan Vexmoor as emergency contact", "Quinlan Vexmoor"),
+                ("Please make Avery Example my emergency contact.", "Avery Example"),
+            ]
+            pdf_stacks = []
+            for index, (pdf_text, _) in enumerate(pdf):
+                other = _Stack(lambda m, t: {"content": "Noted."}, detector=detector, ctx={**CTX, "session_id": f"pdf-{index}"})
+                other([{"role": "user", "content": pdf_text}])
+                pdf_stacks.append(other)
         sent = json.loads(stack.model.inputs[0])[0]["content"]
         self.assertRegex(
             sent, r"^Please set \[NAME_1_\w{6}\] as my emergency contact; reach them at \[EMAIL_1_\w{6}\] or \[PHONE_1_\w{6}\]\.$"
         )
         self.assert_no_values((name, "Vexmoor", email, phone), *stack.model.inputs, stack.trace_text(), seen.text())
+        for (pdf_text, pdf_name), other in zip(pdf, pdf_stacks):
+            with self.subTest(text=pdf_text):
+                other_sent = json.loads(other.model.inputs[0])[0]["content"]
+                self.assertEqual(1, len(find_tokens(other_sent)))
+                self.assertEqual(pdf_text.replace(pdf_name, find_tokens(other_sent)[0]), other_sent)
+                self.assert_no_values((pdf_name,), *other.model.inputs, other.trace_text(), seen.text())
 
     def test_f2_structural_over_fetch(self):
         """PDF F2 Structural over-fetch: each field gets its policy; no raw sensitive value reaches the model."""

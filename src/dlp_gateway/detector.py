@@ -45,6 +45,7 @@ from typing import Any, Protocol, runtime_checkable
 
 __all__ = [
     "CompositeDetector",
+    "ContactNameDetector",
     "DEFAULT_ENTITY_CATEGORIES",
     "DEFAULT_SCORE_THRESHOLD",
     "Detection",
@@ -93,6 +94,8 @@ KNOWN_GAPS: tuple[str, ...] = (
     "the local E-#### SYS_ID pattern also matches other E-#### codes (for example invoice numbers)",
     "a bare 555-0100 without the +1 prefix is not detected",
     "SSNs Presidio considers invalid, such as 123-45-6789, are not detected",
+    "multi-word names in emergency-contact sentences (for example 'for X as emergency contact', "
+    "'Please make X my emergency contact') are often not tagged PERSON; ContactNameDetector covers these frames",
 )
 """Measured best-effort limits; cover required synthetic formats with patterns."""
 
@@ -399,3 +402,84 @@ def merge_detections(groups: Sequence[Sequence[Detection]]) -> tuple[Detection, 
         else:
             merged.append([start, end, rank])
     return tuple(Detection(start, end, rank[2]) for start, end, rank in merged)
+
+
+_WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
+_GAP = re.compile(r"[ \t]+")
+# A name is placed into a contact slot: "for|make|set|... <Name> as (my) (emergency) contact",
+# "... <Name> my emergency contact", or "(emergency) contact to|is|as|: <Name>".
+_BEFORE_NAME = re.compile(
+    r"(?i)\b(?:for|make|set|add|name|appoint|designate|use|list|put)[ \t]+"
+    r"|\b(?:emergency[ \t]+)?contact[ \t]+(?:to|is|as)[ \t]+|\b(?:emergency[ \t]+)?contact[ \t]*[:=][ \t]*"
+)
+_AFTER_NAME = re.compile(
+    r"(?i)[ \t]+(?:as[ \t]+(?:(?:my|the|our|your|his|her|their|an?)[ \t]+)?(?:new[ \t]+)?(?:emergency[ \t]+)?contact"
+    r"|(?:my|the|our|your|his|her|their)[ \t]+(?:new[ \t]+)?emergency[ \t]+contact)\b"
+)
+_NOT_NAME_WORDS = frozenset(
+    {"my", "the", "our", "your", "his", "her", "their", "a", "an", "this", "that", "new", "emergency", "contact", "as"}
+)
+
+
+class ContactNameDetector:
+    """Finds a capitalized 2-4 word name in an emergency-contact slot.
+
+    Local and rule-based (no name list, model or network). It complements a
+    statistical NER such as Presidio, which often misses names in exactly the
+    sentences this gateway exists for ("Add a contact with new person for X as
+    emergency contact", "Please make X my emergency contact"). To limit false
+    positives a candidate must:
+    * follow an assignment cue (for, make, set, add, ... or "contact to/is/as/:"),
+    * be 2-4 words, each starting upper-case and not all upper-case (so "HR"
+      or "IT" never count), none of them a function word such as my/the/new,
+    * and either be followed by a contact cue ("as ... contact", "my emergency
+      contact") or, after "contact to/is/as/:", end the run of capitalized words.
+    A capitalized multi-word phrase in such a slot is redacted even if it is not
+    a person (for example a team name), which errs on the side of redaction.
+    """
+
+    def __repr__(self) -> str:
+        return "ContactNameDetector()"
+
+    def detect(self, text: str) -> DetectionResult:
+        if not isinstance(text, str):
+            raise DetectorError("text: expected a string")
+        found = []
+        for cue in _BEFORE_NAME.finditer(text):
+            span = _capitalized_run(text, cue.end())
+            if span is None:
+                continue
+            start, end, count = span
+            if not 2 <= count <= 4:
+                continue
+            # After "contact to/is/as/:" the slot itself says this is the contact.
+            if "contact" in cue.group(0).lower() or _AFTER_NAME.match(text, end):
+                found.append(Detection(start, end, "NAME"))
+        return DetectionResult(text_length=len(text), detections=merge_detections([found]))
+
+
+def _capitalized_run(text: str, position: int) -> tuple[int, int, int] | None:
+    """Return (start, end, words) for name words at position, single-space separated.
+
+    At most 5 words are read, so a run longer than 4 is rejected by the caller.
+    """
+    end, count, cursor = position, 0, position
+    while count < 5:
+        word = _WORD.match(text, cursor)
+        if word is None or not _is_name_word(word.group(0)):
+            break
+        end, count = word.end(), count + 1
+        gap = _GAP.match(text, end)
+        if gap is None:
+            break
+        cursor = gap.end()
+    return None if count == 0 else (position, end, count)
+
+
+def _is_name_word(word: str) -> bool:
+    return (
+        len(word) >= 2
+        and word[0].isupper()
+        and not word.isupper()
+        and word.lower() not in _NOT_NAME_WORDS
+    )

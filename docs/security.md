@@ -40,13 +40,20 @@ problem.
   into system, user or assistant text reach the model and the trace, and
   plain-text tool results are rejected. Pass `detector=` for V1 behaviour.
 - **Free-text detection is best effort.** Measured gaps are listed in
-  `dlp_gateway.detector.KNOWN_GAPS`. Among them: lower-case and non-Latin names
+  `dlp_gateway.detector.KNOWN_GAPS`. Presidio with en_core_web_sm often misses
+  multi-word names in emergency-contact sentences ("Add a contact with new
+  person for X as emergency contact", "Please make X my emergency contact");
+  `ContactNameDetector` covers those slots for capitalized 2-4 word names, but a
+  name outside such a slot that Presidio misses still reaches the model on its
+  first mention. Lower-case names, and non-Latin names outside those slots,
   can be missed; capitalized non-names (for example a department) and id-like
   strings can be flagged as names; a person span can swallow a neighbouring
   word; bare `555-0100` and SSNs Presidio considers invalid are missed.
 - **Over-redaction is possible.** The email pattern is generic, the `E-####`
-  pattern also matches other codes, and the known-value sweep redacts every
-  whole-word occurrence of a tokenized value, including very short ones.
+  pattern also matches other codes, a capitalized multi-word phrase placed in an
+  emergency-contact slot (for example a team name) is treated as a name, and the
+  known-value sweep redacts every whole-word occurrence of a tokenized value,
+  including very short ones.
 - **Allowed structured fields are not scanned.** A field whose rule is `allow`
   passes as is, even if it happens to contain a name.
 - **JSON-looking plain text fails closed.** A plain-text tool result that starts

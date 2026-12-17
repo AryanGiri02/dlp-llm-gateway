@@ -13,7 +13,7 @@ from unittest import mock
 
 from dlp_gateway import demo
 from dlp_gateway.agent import FakeHRRepository, scripted_model
-from dlp_gateway.detector import CompositeDetector, DetectorError, PatternDetector, PresidioDetector
+from dlp_gateway.detector import CompositeDetector, ContactNameDetector, DetectorError, PatternDetector, PresidioDetector
 from dlp_gateway.gateway import gateway as production_gateway
 from dlp_gateway.store import InMemoryTokenStore, TokenScope, find_tokens
 
@@ -31,6 +31,11 @@ HIDDEN = (
     SEED["emergency_contact"]["name"],
 )
 SRC = Path(__file__).resolve().parents[1] / "src"
+AUDIT_24_REPRO = [
+    "Please make Blake Sample my emergency contact.",
+    "Update my contact to Avery Example at avery.example@hr.test, SSN 000-00-1001",
+    "exit",
+]
 
 
 class _FakeNer:
@@ -120,6 +125,27 @@ class DemoSessionTest(unittest.TestCase):
         self.assertNotIn("Blake Sample", model_input)
         self.assertRegex(model_input, r"Please make my manager \[NAME_\d+_\w{6}\] my emergency contact\.")
         self.assertIn("PASS", output)
+
+    def test_first_mention_contact_name_is_protected_even_if_ner_misses_it(self):
+        class NoNames:
+            def analyze(self, text, language, entities, score_threshold):
+                return []
+
+        detector = CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector(NoNames()))
+        code, output, _ = _run(AUDIT_24_REPRO, detector=detector)
+        self.assertEqual(0, code, output)
+        self.assertEqual(2, output.count(": PASS"))
+        model_input = "\n".join(_section(output, 2))
+        self.assertNotIn("Blake Sample", model_input)
+        self.assertNotIn("Avery Example", model_input)
+        self.assertRegex(model_input, r"Please make \[NAME_\d+_\w{6}\] my emergency contact\.")
+
+    def test_default_detector_includes_the_contact_name_rule(self):
+        with mock.patch.object(demo.PresidioDetector, "from_spacy_model", return_value=PresidioDetector(_FakeNer())):
+            detector = demo.default_detector()
+        text = "Add a contact with new person for Hollis Wrenford as emergency contact"
+        names = [text[d.start : d.end] for d in detector.detect(text).detections]
+        self.assertEqual(["Hollis Wrenford"], names)
 
     def test_request_without_action_or_findings(self):
         code, output, _ = _run(["What is the weather today?", "exit"])
@@ -276,6 +302,21 @@ class RealPresidioDemoSmokeTest(unittest.TestCase):
         self.assertEqual(2, output.count("PASS"))
         for value in HIDDEN:
             self.assertNotIn(value, output + err.getvalue())
+
+    def test_audit_24_first_mention_repro_passes(self):
+        def blocked(sock, address):
+            raise OSError("network blocked")
+
+        out = io.StringIO()
+        with mock.patch.object(socket.socket, "connect", blocked):
+            code = demo.run_demo(AUDIT_24_REPRO, out=out, tenant_id="demo-tenant-a24", session_id="demo-session-a24")
+        output = out.getvalue()
+        self.assertEqual(0, code, output)
+        self.assertEqual(2, output.count(": PASS"))
+        self.assertNotIn("FAIL", output)
+        model_input = "\n".join(_section(output, 2))
+        for raw in ("Blake Sample", "Avery Example", "avery.example@hr.test", "000-00-1001"):
+            self.assertNotIn(raw, model_input)
 
 
 if __name__ == "__main__":
