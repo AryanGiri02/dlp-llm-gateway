@@ -647,38 +647,119 @@ class FailClosedTest(unittest.TestCase):
         self.assertEqual((("NAME", "Zoë"),), store.known_values(scope()))
 
 
+class _Retry:
+    def __init__(self, backoff, retries):
+        self.backoff, self.retries = backoff, retries
+
+
+class _NoBackoff:
+    pass
+
+
+def redis_modules(redis_cls):
+    """sys.modules entries standing in for redis-py, so from_url needs no install."""
+    return {
+        "redis": types.SimpleNamespace(Redis=redis_cls),
+        "redis.backoff": types.SimpleNamespace(NoBackoff=_NoBackoff),
+        "redis.retry": types.SimpleNamespace(Retry=_Retry),
+    }
+
+
 class FromUrlTest(unittest.TestCase):
     URL = "redis://:hunter2@db.internal:6379/0"
+    PRIVATE = ("redis://", "hunter2", "db.internal", "6379")
 
-    def test_missing_redis_package_gives_install_hint(self):
-        with mock.patch.dict(sys.modules, {"redis": None}):
-            with self.assertRaises(TokenStoreError) as caught:
-                RedisTokenStore.from_url(self.URL)
-        self.assertEqual("redis store unavailable: install the redis extra", str(caught.exception))
-        self.assertIsNone(caught.exception.__cause__)
-
-    def test_from_url_uses_redis_py_without_keeping_the_url(self):
-        seen = {}
+    def setUp(self):
+        self.seen = []
+        seen = self.seen
 
         class Redis(FakeRedis):
             @classmethod
             def from_url(cls, url, **kwargs):
-                seen.update(url=url, kwargs=kwargs)
+                seen.append((url, kwargs))
                 return cls()
 
-        module = types.SimpleNamespace(Redis=Redis)
-        with mock.patch.dict(sys.modules, {"redis": module}):
-            store = RedisTokenStore.from_url(self.URL, key_prefix="demo", idle_ttl_ms=TTL)
-        self.assertEqual({"url": self.URL, "kwargs": {"decode_responses": False}}, seen)
+        self.modules = redis_modules(Redis)
+        redis_logger = logging.getLogger("redis")
+        self.addCleanup(redis_logger.setLevel, redis_logger.level)
+
+    def from_url(self, *args, **kwargs):
+        with mock.patch.dict(sys.modules, self.modules):
+            return RedisTokenStore.from_url(*args, **kwargs)
+
+    def assert_fixed_error(self, run, reason):
+        with self.assertRaises(TokenStoreError) as caught:
+            run()
+        self.assertEqual(reason, str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+        for private in self.PRIVATE:
+            self.assertNotIn(private, str(caught.exception) + repr(caught.exception.args))
+
+    def limits(self):
+        (_, kwargs), = self.seen
+        retry = kwargs.pop("retry")
+        self.assertIsInstance(retry.backoff, _NoBackoff)
+        return kwargs, retry.retries
+
+    def test_missing_redis_package_gives_install_hint(self):
+        for missing in ("redis", "redis.backoff", "redis.retry"):
+            with self.subTest(missing=missing):
+                with mock.patch.dict(sys.modules, {**self.modules, missing: None}):
+                    self.assert_fixed_error(
+                        lambda: RedisTokenStore.from_url(self.URL),
+                        "redis store unavailable: install the redis extra",
+                    )
+
+    def test_from_url_uses_redis_py_without_keeping_the_url(self):
+        store = self.from_url(self.URL, key_prefix="demo", idle_ttl_ms=TTL)
+        self.assertEqual(self.URL, self.seen[0][0])
+        self.assertEqual(
+            ({"decode_responses": False, "socket_timeout": 2.0, "socket_connect_timeout": 2.0}, 1),
+            self.limits(),
+            "bounded defaults, not redis-py's",
+        )
         self.assertNotIn("hunter2", repr(store) + repr(vars(store)))
+        self.assertEqual("RedisTokenStore()", repr(store))
         self.assertEqual("Alice", store.resolve(scope(), store.get_or_create(scope(), "NAME", "Alice")))
         server = store._client.server
         self.assertIn("pexpire", server.calls, "idle_ttl_ms is passed through")
         self.assertEqual(TTL, FakeRedis(server).pttl(scope_key(server)))
-        with mock.patch.dict(sys.modules, {"redis": module}):
-            with self.assertRaises(TokenStoreError) as caught:
-                RedisTokenStore.from_url(self.URL, idle_ttl_ms=0)
-        self.assertEqual("redis store: invalid idle ttl", str(caught.exception))
+        self.assertIn(b"demo:tags", server.snapshot(), "key_prefix is passed through")
+        self.assert_fixed_error(lambda: self.from_url(self.URL, idle_ttl_ms=0), "redis store: invalid idle ttl")
+
+    def test_explicit_limits_reach_redis_py(self):
+        self.from_url(self.URL, socket_timeout=0.5, socket_connect_timeout=30, retries=3)
+        self.assertEqual(
+            ({"decode_responses": False, "socket_timeout": 0.5, "socket_connect_timeout": 30.0}, 3), self.limits()
+        )
+        self.seen.clear()
+        self.from_url(self.URL, retries=0)
+        self.assertEqual(0, self.limits()[1])
+
+    def test_invalid_limits_fail_with_fixed_errors_before_any_client(self):
+        bad_timeouts = (0, -1, 30.001, 31, float("nan"), float("inf"), True, None, "2", 10**400)
+        for value in bad_timeouts:
+            for name in ("socket_timeout", "socket_connect_timeout"):
+                with self.subTest(name=name, value=value):
+                    self.assert_fixed_error(
+                        lambda: self.from_url(self.URL, **{name: value}), "redis store: invalid timeout"
+                    )
+        for value in (-1, 4, True, 1.0, None, "1"):
+            with self.subTest(retries=value):
+                self.assert_fixed_error(lambda: self.from_url(self.URL, retries=value), "redis store: invalid retries")
+        self.assertEqual([], self.seen, "no client is built for invalid limits")
+
+    def test_url_limit_options_are_rejected_without_showing_the_url(self):
+        for option in ("socket_timeout=60", "socket_connect_timeout=60", "timeout=60", "retry_on_timeout=yes",
+                       "retry_on_error=TimeoutError", "db=0&socket_timeout="):
+            with self.subTest(option=option):
+                self.assert_fixed_error(
+                    lambda: self.from_url(f"{self.URL}?{option}"),
+                    "redis store: set timeouts and retries as arguments, not in the url",
+                )
+        self.assertEqual([], self.seen)
+        self.from_url(f"{self.URL}?ssl_cert_reqs=required")
+        self.assertEqual(f"{self.URL}?ssl_cert_reqs=required", self.seen[0][0], "other options pass through")
 
     def test_bad_url_errors_hide_the_url(self):
         class Redis:
@@ -686,18 +767,117 @@ class FromUrlTest(unittest.TestCase):
             def from_url(cls, url, **kwargs):
                 raise ValueError(f"bad url {url}")
 
-        with mock.patch.dict(sys.modules, {"redis": types.SimpleNamespace(Redis=Redis)}):
-            for url in (self.URL, "", None):
+        with mock.patch.dict(sys.modules, redis_modules(Redis)):
+            for url in (self.URL, "", None, "redis://[db.internal:6379/0"):
                 with self.subTest(url=url):
-                    with self.assertRaises(TokenStoreError) as caught:
-                        RedisTokenStore.from_url(url)
-                    self.assertEqual("redis store: invalid url", str(caught.exception))
-                    self.assertNotIn("hunter2", repr(caught.exception.args))
-                    self.assertIsNone(caught.exception.__cause__)
+                    self.assert_fixed_error(lambda: RedisTokenStore.from_url(url), "redis store: invalid url")
+
+    def test_options_are_explicit_keyword_only_and_match_the_constructor(self):
+        from_url = inspect.signature(RedisTokenStore.from_url).parameters
+        init = inspect.signature(RedisTokenStore).parameters
+        self.assertEqual(
+            ["url", "key_prefix", "tag_factory", "idle_ttl_ms", "socket_timeout", "socket_connect_timeout", "retries"],
+            list(from_url),
+        )
+        for name in ("key_prefix", "tag_factory", "idle_ttl_ms"):
+            with self.subTest(name=name):
+                self.assertEqual(inspect.Parameter.KEYWORD_ONLY, from_url[name].kind)
+                self.assertEqual(init[name].default, from_url[name].default)
+        for name in ("socket_timeout", "socket_connect_timeout", "retries"):
+            self.assertEqual(inspect.Parameter.KEYWORD_ONLY, from_url[name].kind)
+        with self.assertRaises(TypeError) as caught:
+            self.from_url(self.URL, idle_ttl=5)
+        with self.assertRaises(TypeError):
+            self.from_url(self.URL, "demo")
+        for private in self.PRIVATE:
+            self.assertNotIn(private, str(caught.exception))
+        self.assertEqual([], self.seen)
+
+    def test_from_url_raises_the_redis_logger_to_info(self):
+        redis_logger = logging.getLogger("redis")
+        for before, after in ((logging.NOTSET, logging.INFO), (logging.DEBUG, logging.INFO),
+                              (logging.WARNING, logging.WARNING)):
+            with self.subTest(before=before):
+                redis_logger.setLevel(before)
+                self.from_url(self.URL)
+                self.assertEqual(after, redis_logger.level)
 
     def test_module_import_does_not_load_redis(self):
         self.assertNotIn("redis", vars(redis_store))
         self.assertIsInstance(RedisTokenStore(FakeRedis()), TokenStore)
+
+
+@unittest.skipUnless(importlib.util.find_spec("redis"), "redis-py not installed")
+class RealRedisPyFromUrlTest(unittest.TestCase):
+    """from_url on the real redis-py: no server; name lookups and connects are refused."""
+
+    URL = "redis://:hunter2@db.internal:6379/0"
+
+    def setUp(self):
+        redis_logger = logging.getLogger("redis")
+        self.addCleanup(redis_logger.setLevel, redis_logger.level)
+        redis_logger.setLevel(logging.NOTSET)
+        lookups = []
+
+        def refuse(*args, **kwargs):
+            lookups.append(args[:1])
+            raise OSError("refused by test")
+
+        self.lookups = lookups
+        for target in ("socket.getaddrinfo", "socket.socket.connect"):
+            patcher = mock.patch(target, refuse)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def connection(self, store):
+        return store._client.connection_pool.make_connection()  # built, not connected
+
+    def test_limits_reach_redis_py_connections(self):
+        from redis.backoff import NoBackoff
+
+        for kwargs, expected in (
+            ({}, (2.0, 2.0, 1)),
+            ({"socket_timeout": 0.5, "socket_connect_timeout": 3, "retries": 0}, (0.5, 3.0, 0)),
+        ):
+            with self.subTest(kwargs=kwargs):
+                conn = self.connection(RedisTokenStore.from_url(self.URL, **kwargs))
+                self.assertEqual(
+                    expected, (conn.socket_timeout, conn.socket_connect_timeout, conn.retry.get_retries())
+                )
+                self.assertIsInstance(conn.retry._backoff, NoBackoff)
+        self.assertEqual([], self.lookups, "building a store opens nothing")
+
+    def capture_debug(self):
+        records = []
+        handler = logging.Handler(logging.DEBUG)
+        handler.emit = lambda record: records.append(record.getMessage())
+        root = logging.getLogger()
+        self.addCleanup(root.removeHandler, handler)
+        self.addCleanup(root.setLevel, root.level)
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        return records
+
+    def test_failures_expose_no_url_host_or_password(self):
+        records = self.capture_debug()
+        store = RedisTokenStore.from_url(self.URL)
+        with self.assertRaises(TokenStoreError) as caught:
+            store.get_or_create(scope(), "NAME", "Alice")
+        self.assertEqual(UNAVAILABLE, str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertEqual(2, len(self.lookups), "the connect is tried once more, then fails closed")
+        text = str(caught.exception) + repr(store) + "\n".join(records)
+        for private in ("hunter2", "db.internal", "redis://", "Alice"):
+            self.assertNotIn(private, text)
+
+    def test_from_url_turns_off_redis_py_debug_failure_records(self):
+        # redis-py logs a failed operation's host details only when this is True.
+        from redis.client import is_debug_log_enabled
+
+        self.capture_debug()
+        self.assertTrue(is_debug_log_enabled(), "control: root DEBUG enables redis-py's host-detail records")
+        RedisTokenStore.from_url(self.URL)
+        self.assertFalse(is_debug_log_enabled())
 
 
 class GatewaySubstitutionTest(unittest.TestCase):

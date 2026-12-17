@@ -47,15 +47,25 @@ password, command, key, token or value is exposed. redis-py's own client may
 re-send a command or a whole EXEC after a connection error; every step here is
 safe to re-send (a re-sent HINCRBY only leaves a counter gap, and the write
 EXEC verifies by read-back rather than by HSETNX's reply).
+
+Bounded waits: the instance lock is held across network I/O, so a stalled
+server blocks every caller of that instance. from_url therefore passes
+socket_timeout, socket_connect_timeout and Retry(NoBackoff(), retries) to
+redis-py explicitly (redis-py 8.2.1 would otherwise use 5 s timeouts; a
+directly built redis.Redis() also retries 10 times with backoff), and rejects
+URLs that set those options in the query string, where redis-py lets them win.
+An injected client keeps whatever limits it was built with.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import threading
 from collections.abc import Callable
+from urllib.parse import parse_qs, urlsplit
 
 from dlp_gateway.store import (
     _CATEGORY_PATTERN,
@@ -74,6 +84,16 @@ CLIENT_METHODS = ("hget", "hincrby", "hdel", "delete", "sadd", "pipeline")
 PIPELINE_METHODS = ("hget", "hsetnx", "hgetall", "pexpire")
 MIN_IDLE_TTL_MS = 1_000
 MAX_IDLE_TTL_MS = 2_592_000_000  # 30 days
+DEFAULT_SOCKET_TIMEOUT_S = 2.0
+DEFAULT_SOCKET_CONNECT_TIMEOUT_S = 2.0
+DEFAULT_RETRIES = 1
+MAX_TIMEOUT_S = 30.0
+MAX_RETRIES = 3
+# redis-py lets these URL query options override from_url's arguments.
+_URL_LIMIT_OPTIONS = frozenset(
+    {"socket_timeout", "socket_connect_timeout", "timeout", "retry_on_timeout", "retry_on_error"}
+)
+_REDIS_LOGGER = "redis"
 _PREFIX = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _UNAVAILABLE = "token store unavailable"
 _BAD_REPLY = "token store: unexpected reply"
@@ -113,6 +133,11 @@ def _integer(reply: object) -> int:
     raise TokenStoreError(_BAD_REPLY)
 
 
+def _seconds(value: object) -> bool:
+    """True for an int or float in (0, MAX_TIMEOUT_S]; bool, NaN and inf are rejected."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= MAX_TIMEOUT_S
+
+
 class RedisTokenStore:
     """Tenant + session scoped token store on a Redis-compatible server."""
 
@@ -146,24 +171,57 @@ class RedisTokenStore:
         return "RedisTokenStore()"
 
     @classmethod
-    def from_url(cls, url: str, **options: object) -> RedisTokenStore:
+    def from_url(
+        cls,
+        url: str,
+        *,
+        key_prefix: str = "dlpgw",
+        tag_factory: Callable[[], str] = _random_tag,
+        idle_ttl_ms: int | None = None,
+        socket_timeout: float = DEFAULT_SOCKET_TIMEOUT_S,
+        socket_connect_timeout: float = DEFAULT_SOCKET_CONNECT_TIMEOUT_S,
+        retries: int = DEFAULT_RETRIES,
+    ) -> RedisTokenStore:
         """Build a store on redis.Redis.from_url; needs the optional redis extra.
 
         No connection is opened here; the first command connects. The URL (and
         any password in it) is passed to redis-py and never kept or shown.
-        Options (key_prefix, tag_factory, idle_ttl_ms) go to the constructor.
+        Timeouts are seconds in (0, 30]; retries is 0-3, re-sent with no
+        backoff. The "redis" logger is raised to INFO (stricter levels are
+        kept), because redis-py's DEBUG failure records include the host.
         """
         try:
             import redis
+            from redis.backoff import NoBackoff
+            from redis.retry import Retry
         except ImportError:
             raise TokenStoreError("redis store unavailable: install the redis extra") from None
         if not isinstance(url, str) or not url:
             raise TokenStoreError("redis store: invalid url")
+        if not (_seconds(socket_timeout) and _seconds(socket_connect_timeout)):
+            raise TokenStoreError("redis store: invalid timeout")
+        if not (isinstance(retries, int) and not isinstance(retries, bool) and 0 <= retries <= MAX_RETRIES):
+            raise TokenStoreError("redis store: invalid retries")
         try:
-            client = redis.Redis.from_url(url, decode_responses=False)
+            query = parse_qs(urlsplit(url).query, keep_blank_values=True)
         except Exception:
             raise TokenStoreError("redis store: invalid url") from None
-        return cls(client, **options)
+        if _URL_LIMIT_OPTIONS.intersection(query):
+            raise TokenStoreError("redis store: set timeouts and retries as arguments, not in the url")
+        try:
+            client = redis.Redis.from_url(
+                url,
+                decode_responses=False,
+                socket_timeout=float(socket_timeout),
+                socket_connect_timeout=float(socket_connect_timeout),
+                retry=Retry(NoBackoff(), retries),
+            )
+        except Exception:
+            raise TokenStoreError("redis store: invalid url") from None
+        redis_logger = logging.getLogger(_REDIS_LOGGER)
+        if redis_logger.level < logging.INFO:
+            redis_logger.setLevel(logging.INFO)
+        return cls(client, key_prefix=key_prefix, tag_factory=tag_factory, idle_ttl_ms=idle_ttl_ms)
 
     # TokenStore protocol -------------------------------------------------
 
