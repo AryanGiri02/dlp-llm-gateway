@@ -267,17 +267,12 @@ class LiveTransportTest(LiveStoreCase, unittest.TestCase):
         user = userinfo.partition(":")[0]
         # Keep host and port exactly as given, so IPv6 brackets survive.
         bad_url = urlunsplit((parts.scheme, f"{user}:{wrong}@{hostport}", parts.path, parts.query, parts.fragment))
-        records = []
-        handler = logging.Handler(logging.DEBUG)
-        handler.emit = lambda record: records.append(record.getMessage())
-        root = logging.getLogger()
-        self.addCleanup(root.removeHandler, handler)
-        self.addCleanup(root.setLevel, root.level)
-        root.addHandler(handler)
-        root.setLevel(logging.DEBUG)
         store = RedisTokenStore.from_url(bad_url, key_prefix=self.new_prefix())
-        with self.assertRaises(TokenStoreError) as caught:
-            store.get_or_create(live_scope(), "EMAIL", person(1))
+        # The module holds the redis logger at ERROR; capture its DEBUG to WARNING
+        # records for this call only, then return to that floor.
+        with live_redis.captured_logs() as records:
+            with self.assertRaises(TokenStoreError) as caught:
+                store.get_or_create(live_scope(), "EMAIL", person(1))
         error = caught.exception
         self.assertEqual("token store unavailable", str(error))
         self.assertIsNone(error.__cause__)

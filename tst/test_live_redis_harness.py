@@ -510,6 +510,59 @@ class QuietRedisLogsTest(unittest.TestCase):
         self.assertEqual([], records)
 
 
+class CapturedLogsTest(unittest.TestCase):
+    """live_redis.captured_logs (T4's leak capture) sees redis-py below ERROR, then restores the floor."""
+
+    def setUp(self):
+        root, redis_logger = logging.getLogger(), logging.getLogger("redis")
+        self.addCleanup(root.setLevel, root.level)
+        self.addCleanup(redis_logger.setLevel, redis_logger.level)
+        redis_logger.setLevel(logging.NOTSET)
+        live_redis.quiet_redis_logs()  # the live module's normal ERROR floor
+        root.setLevel(logging.WARNING)
+        # These tests log synthetic secrets on purpose: detach every other root
+        # handler, so only captured_logs() ever sees them.
+        saved = list(root.handlers)
+        for handler in saved:
+            root.removeHandler(handler)
+        self.addCleanup(lambda: [root.addHandler(handler) for handler in saved])
+        self.handlers = []
+
+    def assert_restored(self):
+        self.assertEqual(logging.ERROR, logging.getLogger("redis").level)
+        self.assertEqual(logging.WARNING, logging.getLogger().level)
+        self.assertEqual(self.handlers, logging.getLogger().handlers)
+
+    def test_redis_debug_info_and_warning_records_are_captured_for_the_leak_check(self):
+        connection = logging.getLogger("redis.connection")
+        with live_redis.captured_logs() as records:
+            self.assertEqual(logging.DEBUG, logging.getLogger("redis").level)
+            connection.debug("debug %s", FAKE_HOST)
+            connection.info("info %s", FAKE_PASSWORD)
+            connection.warning("Server/proxy at %s does not support HELLO", FAKE_HOST + ":6380")
+        self.assertEqual(
+            ["debug " + FAKE_HOST, "info " + FAKE_PASSWORD, "Server/proxy at " + FAKE_HOST + ":6380 does not support HELLO"],
+            records,
+        )
+        self.assert_restored()
+        connection.warning("after %s", FAKE_HOST)
+        self.assertEqual(3, len(records), "nothing is captured after exit")
+
+    def test_levels_and_handler_are_restored_when_the_call_raises(self):
+        with self.assertRaises(TokenStoreError):
+            with live_redis.captured_logs():
+                raise TokenStoreError("token store unavailable")
+        self.assert_restored()
+
+    @unittest.skipUnless(importlib.util.find_spec("redis"), "redis-py not installed")
+    def test_capture_entered_after_from_url_keeps_debug(self):
+        store = RedisTokenStore.from_url(FAKE_URL, key_prefix="dlpgw")  # raises the redis logger to INFO at most
+        self.addCleanup(store._client.close)
+        with live_redis.captured_logs():
+            self.assertEqual(logging.DEBUG, logging.getLogger("redis").level)
+        self.assert_restored()
+
+
 class PacedRaceTest(unittest.TestCase):
     """live_redis.paced_race (M4's pacing): a failing writer or deleter stops every thread at once."""
 

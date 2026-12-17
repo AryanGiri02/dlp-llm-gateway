@@ -35,13 +35,14 @@ CLI (opted in): python -m tst.live_redis sweep [--delete] [--min-age-minutes N]
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 import re
 import secrets
 import sys
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 
 from dlp_gateway.redis_store import RedisTokenStore
@@ -54,6 +55,7 @@ __all__ = [
     "Inspector",
     "LiveRedisConfigError",
     "LiveRedisError",
+    "captured_logs",
     "cleanup",
     "inspect_client",
     "old_enough",
@@ -105,6 +107,31 @@ def quiet_redis_logs() -> int:
     if previous < logging.ERROR:
         redis_logger.setLevel(logging.ERROR)
     return previous
+
+
+@contextlib.contextmanager
+def captured_logs() -> Iterator[list[str]]:
+    """Capture every log message, redis-py's DEBUG to WARNING included, for a leak check.
+
+    Lowers the "redis" logger and the root logger to DEBUG and adds one
+    capturing handler; on exit removes the handler and restores both levels,
+    so a live run returns to quiet_redis_logs()'s ERROR floor. Enter it after
+    RedisTokenStore.from_url, which raises the "redis" logger to INFO.
+    """
+    records: list[str] = []
+    handler = logging.Handler(logging.DEBUG)
+    handler.emit = lambda record: records.append(record.getMessage())
+    root, redis_logger = logging.getLogger(), logging.getLogger("redis")
+    root_level, redis_level = root.level, redis_logger.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    redis_logger.setLevel(logging.DEBUG)
+    try:
+        yield records
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(root_level)
+        redis_logger.setLevel(redis_level)
 
 
 def _env(environ: Mapping[str, str] | None) -> Mapping[str, str]:
