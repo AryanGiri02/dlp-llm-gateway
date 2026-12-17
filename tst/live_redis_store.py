@@ -29,11 +29,12 @@ import secrets
 import socket
 import ssl
 import threading
+import sys
 import time
 import traceback
 import unittest
 from unittest import mock
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from dlp_gateway.redis_store import RedisTokenStore
 from dlp_gateway.store import TOKEN_PATTERN, TokenScope, TokenStoreError
@@ -52,9 +53,10 @@ CONTRACT_TTL_MS = 60_000
 SHORT_TTL_MS = 2_000
 RACE_INSTANCES = 8
 RACE_VALUES = 20
-RACE_SECONDS = 10.0
+RACE_WRITER_CALLS = 300  # M4: get_or_create calls per writer (4 writers)
+RACE_DELETES = 40  # M4: one delete after every 30 writer calls in total
 TENANT = "tenant-live"
-_RUN = {"inspector": None, "prefixes": []}
+_RUN = {"inspector": None, "prefixes": [], "redis_log_level": None}
 
 
 def setUpModule():
@@ -63,6 +65,7 @@ def setUpModule():
     live_redis.live_url()
     if importlib.util.find_spec("redis") is None:
         raise live_redis.LiveRedisConfigError(live_redis.NO_CLIENT)
+    _RUN["redis_log_level"] = live_redis.quiet_redis_logs()
     _RUN["inspector"] = live_redis.inspect_client()
 
 
@@ -70,6 +73,8 @@ def tearDownModule():
     inspector = _RUN["inspector"]
     if inspector is None:
         return
+    if _RUN["redis_log_level"] is not None:
+        logging.getLogger("redis").setLevel(_RUN["redis_log_level"])
     mine = set(_RUN["prefixes"])
     left = {prefix: count for prefix, count in live_redis.sweep(inspector).items() if prefix in mine}
     if left:
@@ -258,9 +263,10 @@ class LiveTransportTest(LiveStoreCase, unittest.TestCase):
         parts = urlsplit(url)
         self.assertTrue(parts.password, "live redis check: the url carries no password")
         wrong = "zz-wrong-" + secrets.token_hex(8)
-        user = parts.username or ""
-        netloc = f"{user}:{wrong}@{parts.hostname}" + (f":{parts.port}" if parts.port else "")
-        bad_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        userinfo, _, hostport = parts.netloc.rpartition("@")
+        user = userinfo.partition(":")[0]
+        # Keep host and port exactly as given, so IPv6 brackets survive.
+        bad_url = urlunsplit((parts.scheme, f"{user}:{wrong}@{hostport}", parts.path, parts.query, parts.fragment))
         records = []
         handler = logging.Handler(logging.DEBUG)
         handler.emit = lambda record: records.append(record.getMessage())
@@ -278,7 +284,8 @@ class LiveTransportTest(LiveStoreCase, unittest.TestCase):
         text = "\n".join(
             [str(error), repr(error), repr(store), *traceback.format_exception(error), *records]
         )
-        self.assert_absent(text, [parts.hostname, parts.password, wrong, url, bad_url, person(1)])
+        private = [parts.hostname, hostport, parts.password, unquote(parts.password), wrong, url, bad_url, person(1)]
+        self.assert_absent(text, private)
 
 
 class LiveMultiInstanceTest(LiveStoreCase, unittest.TestCase):
@@ -340,9 +347,11 @@ class LiveMultiInstanceTest(LiveStoreCase, unittest.TestCase):
         prefix = self.prefixes[-1]
         deleter = self.live_store(prefix)
         mine = live_scope("session-churn")
-        stop = time.monotonic() + RACE_SECONDS
+        progress = threading.Condition()
+        step = len(writers) * RACE_WRITER_CALLS // (RACE_DELETES + 1)  # 29 calls per window
         bound = {}
         conflicts = []
+        counts = {"attempts": 0, "calls": 0, "refusals": 0, "deletes": 0}
         lock = threading.Lock()
 
         def record(token, value):
@@ -350,39 +359,63 @@ class LiveMultiInstanceTest(LiveStoreCase, unittest.TestCase):
                 if bound.setdefault(token, value) != value:
                     conflicts.append(1)
 
-        refusals = []
-
         def write(store, offset):
-            index = offset
-            while time.monotonic() < stop:
+            for index in range(offset, offset + RACE_WRITER_CALLS):
+                with progress:
+                    # Stay at most two delete windows ahead, so every window overlaps a delete.
+                    progress.wait_for(
+                        lambda: counts["attempts"] < (counts["deletes"] + 2) * step
+                        or counts["deletes"] >= RACE_DELETES,
+                        timeout=60,
+                    )
+                    counts["attempts"] += 1
+                    progress.notify_all()
                 value = person(index % 10)
-                index += 1
                 try:
                     token = store.get_or_create(mine, "EMAIL", value)
                 except TokenStoreError as error:
-                    # Known fail-closed refusal: the scope was deleted and recreated
-                    # between this call's first read and its token check.
+                    # Known fail-closed refusal: the session was deleted and recreated
+                    # (by any write) between this call's first read and its token check.
                     if str(error) != "token store integrity check failed":
                         raise
-                    refusals.append(1)
+                    with lock:
+                        counts["refusals"] += 1
                     continue
+                with lock:
+                    counts["calls"] += 1
                 record(token, value)
                 resolved = store.resolve(mine, token)
                 if resolved is not None:
                     record(token, resolved)
 
         def delete():
-            while time.monotonic() < stop:
+            # Deletes are paced by writer progress, not by time, so the interleaving
+            # and the command count do not depend on the link's round-trip time.
+            for number in range(1, RACE_DELETES + 1):
+                with progress:
+                    progress.wait_for(lambda n=number: counts["attempts"] >= n * step, timeout=60)
                 deleter.delete_scope(mine)
-                time.sleep(0.05)
+                with progress:
+                    counts["deletes"] += 1
+                    progress.notify_all()
 
         targets = [lambda s=s, o=o: write(s, o) for o, s in enumerate(writers)] + [delete]
         errors = run_threads(targets)
+        # Counts only, never values or tokens; shown with -v so a run can report them.
+        print(f"\nM4: {counts['calls']} calls, {counts['refusals']} fail-closed refusals, "
+              f"{counts['deletes']} deletes, {len(bound)} tokens", file=sys.stderr)
         self.assertEqual([], errors)
+        self.assertEqual(RACE_DELETES, counts["deletes"])
         self.assertEqual([], conflicts, "a token string was bound to two values")
-        self.assertGreater(len(bound), 10, "the race produced several scope lifetimes")
-        self.assertLess(len(refusals), len(bound), "refusals stay the exception")
         self.assertTrue(all(TOKEN_PATTERN.fullmatch(token) for token in bound))
+        # Refusals are transient: with no delete running, every value gets one token on every instance.
+        for index in range(10):
+            tokens = {store.get_or_create(mine, "EMAIL", person(index)) for store in writers}
+            self.assertEqual(1, len(tokens))
+            token = tokens.pop()
+            record(token, person(index))
+            self.assertEqual(person(index), deleter.resolve(mine, token))
+        self.assertEqual([], conflicts, "a token string was bound to two values")
 
 
 class LiveExpiryTest(LiveStoreCase, unittest.TestCase):
