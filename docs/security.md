@@ -31,6 +31,11 @@ problem.
 - **Offline.** No module opens a network connection. The real-engine tests block
   socket connects and pass. Installing the optional Presidio extra needs network
   once.
+- **Local cache write.** With Presidio, tldextract (used by its email
+  recognizer) writes a public-suffix cache file and a lock file outside the
+  repository, by default under `~/.cache/python-tldextract/` (or under
+  `XDG_CACHE_HOME`). Set `TLDEXTRACT_CACHE` to move it. The files hold the
+  public-suffix list, not analyzed text.
 - **Data.** All data in the repository is synthetic: `.test` email domains,
   `555` phone numbers, `000-` SSNs, `TEST-` bank accounts and `E-####` ids.
 
@@ -53,7 +58,9 @@ problem.
   pattern also matches other codes, a capitalized multi-word phrase placed in an
   emergency-contact slot (for example a team name) is treated as a name, and the
   known-value sweep redacts every whole-word occurrence of a tokenized value,
-  including very short ones.
+  including very short ones. Values with no letter or digit (such as `-` or a
+  blank) are never swept, and a longer detected value that overlaps a known
+  value is replaced whole, with the longer value's category.
 - **Allowed structured fields are not scanned.** A field whose rule is `allow`
   passes as is, even if it happens to contain a name.
 - **JSON-looking plain text fails closed.** A plain-text tool result that starts
@@ -71,10 +78,10 @@ problem.
 - **The agent is a stand-in** for the fake agent the problem statement says is
   provided; its tools, schemas and repository are synthetic.
 
-## Stated assumptions
+## Design choices
 
-These behaviours are implemented and tested but still awaiting the owner's
-final approval:
+The problem statement leaves these behaviours open. They are deliberate
+choices, implemented and tested:
 
 - A trace-sink failure fails the call closed and is not retried.
 - The composition structure described in [architecture.md](architecture.md).
