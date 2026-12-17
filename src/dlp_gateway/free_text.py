@@ -13,8 +13,11 @@ tokenize) as exact literals: no case folding or fuzzy matching, longest value
 first, and a match must not continue an alphanumeric word at either end
 ("Blake Sample" does not match inside "Blake Samples"). Values with no letter
 or digit (such as "-", "." or " ") are never swept, and a match never overlaps
-a placeholder. So a name Presidio misses is still caught once the scope has
-seen it, and other scopes' values are never consulted.
+a placeholder. Leading and trailing whitespace and zero-width characters are
+not part of a swept value: " Blake Sample " is swept as "Blake Sample", the
+matched text is minted exactly like any stored value, and the padded value
+keeps its own token. So a name Presidio misses is still caught once the scope
+has seen it, and other scopes' values are never consulted.
 
 The detectors see the text with only placeholders blanked, never with known
 values removed, so a known value inside a longer sensitive value (a "1001"
@@ -31,6 +34,7 @@ reasons only. Nothing is logged or stored here.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -120,9 +124,13 @@ class FreeTextProtector:
             ):
                 raise FreeTextError("token store failure")
         # Longest value first, then category and value, for a stable result.
-        # A value with no letter or digit ("-", ".", " ") would match inside
+        # Padding is not part of the phrase: " Blake Sample " is swept as
+        # "Blake Sample", so a match does not swallow neighbouring spaces and
+        # the matched text (not the padded value) is what gets tokenized. A
+        # value with no letter or digit ("-", ".", " ") would match inside
         # unrelated text, so it is never swept.
-        unique = {(category, value) for category, value in pairs if any(c.isalnum() for c in value)}
+        unique = {(category, _core(value)) for category, value in pairs}
+        unique = {(category, value) for category, value in unique if any(c.isalnum() for c in value)}
         return sorted(unique, key=lambda pair: (-len(pair[1]), pair[0], pair[1]))
 
     def apply(
@@ -160,6 +168,20 @@ class FreeTextProtector:
     def protect(self, text: str, scope: TokenScope) -> FreeTextResult:
         """Plan and apply in one step."""
         return self.apply(text, self.plan(text, scope), scope)
+
+
+def _core(value: str) -> str:
+    """Strip leading and trailing whitespace and zero-width format characters."""
+    start, end = 0, len(value)
+    while start < end and _is_padding(value[start]):
+        start += 1
+    while end > start and _is_padding(value[end - 1]):
+        end -= 1
+    return value[start:end]
+
+
+def _is_padding(char: str) -> bool:
+    return char.isspace() or unicodedata.category(char) == "Cf"
 
 
 def _blank(text: str, ranges: list[tuple[int, int]]) -> str:

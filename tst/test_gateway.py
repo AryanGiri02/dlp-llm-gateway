@@ -783,6 +783,53 @@ def _lookup(call_id, record):
     ]
 
 
+PADDED_TEXTS = (
+    ("Blake Sample is not responding.", "{token} is not responding."),
+    ("Blake Sample", "{token}"),
+    ("Is it Blake Sample?", "Is it {token}?"),
+    ("(Blake Sample), please call.", "({token}), please call."),
+    ("Employee Blake Sample not found.", "Employee {token} not found."),
+    ("Please make Blake Sample my emergency contact.", "Please make {token} my emergency contact."),
+)
+PADDED_VALUES = (" Blake Sample ", "\tBlake Sample\n", "\u00a0Blake Sample\u3000", "\u200bBlake Sample\ufeff", "\u2003 Blake Sample\u2009")
+
+
+def _send(case, history, store, detector, run_id="run-1", respond=None):
+    model = _FakeModel(respond or (lambda m: {"content": "ok", "tool_calls": []}))
+    sink = InMemoryTraceSink()
+    result = case.wrap(model, store=store, sink=sink, policy=_acceptance_policy(), detector=detector)(history, TOOLS, {**CTX, "run_id": run_id})
+    return json.loads(model.received[0][0]), case.trace_text(sink), result
+
+
+def _assert_padded_value_swept(case, detector):
+    """A padded structured name protects the unpadded phrase in later free
+    text, keeps the surrounding text exactly, and keeps its own exact token."""
+    scope = TokenScope(TENANT, SESSION)
+    for padded in PADDED_VALUES:
+        for text, expected in PADDED_TEXTS:
+            for same_call in (True, False):
+                with case.subTest(padded=padded, text=text, same_call=same_call):
+                    store = InMemoryTokenStore()
+                    lookup = _lookup("c1", {"name": padded, "status": "Active"})
+                    if same_call:
+                        sent, trace, _ = _send(case, [{"role": "user", "content": text}] + lookup, store, detector)
+                        structured = sent[2]["content"]["name"]
+                    else:
+                        first, _, _ = _send(case, [{"role": "user", "content": "hi"}] + lookup, store, detector)
+                        structured = first[2]["content"]["name"]
+                        sent, trace, _ = _send(case, [{"role": "user", "content": text}], store, detector, run_id="run-2")
+                    content = sent[0]["content"]
+                    tokens = find_tokens(content)
+                    case.assertEqual(1, len(tokens), content)
+                    case.assertEqual(expected.format(token=tokens[0]), content)
+                    case.assertNotEqual(structured, tokens[0])
+                    case.assertEqual(padded, store.resolve(scope, structured))
+                    case.assertEqual("Blake Sample", store.resolve(scope, tokens[0]))
+                    for raw in ("Blake", "Sample"):
+                        case.assertNotIn(raw, json.dumps(sent, ensure_ascii=False))
+                        case.assertNotIn(raw, trace)
+
+
 class KnownValueRegressionTest(_GatewayTestCase):
     """Short, punctuation-only or blank tokenized values never split detected
     values or existing placeholders, in the same call or a later turn."""
@@ -829,6 +876,22 @@ class KnownValueRegressionTest(_GatewayTestCase):
         scope = TokenScope(TENANT, SESSION)
         self.assertEqual([("NAME", " "), ("NAME", "Blake Sample")], sorted(store.known_values(scope)))
         self.assertEqual("Blake Sample", store.resolve(scope, token))
+
+    def test_padded_tool_value_protects_unpadded_phrase_in_free_text(self):
+        _assert_padded_value_swept(self, PatternDetector())
+
+    def test_padded_tool_value_and_its_free_text_match_rehydrate_to_their_own_text(self):
+        store = InMemoryTokenStore()
+        first, _, _ = _send(self, [{"role": "user", "content": "hi"}] + _lookup("c1", {"name": " Blake Sample ", "status": "Active"}), store, PatternDetector())
+        structured = first[2]["content"]["name"]
+        history = [{"role": "user", "content": "Please make Blake Sample my emergency contact."}]
+        sent, _, _ = _send(self, history, store, PatternDetector(), run_id="run-2")
+        typed = find_tokens(sent[0]["content"])[0]
+        for token, value in ((structured, " Blake Sample "), (typed, "Blake Sample")):
+            with self.subTest(token=token):
+                call = {"id": "c2", "name": "update_record", "arguments": {"emergency_contact": {"name": token}}}
+                _, _, result = _send(self, history, store, PatternDetector(), run_id="run-3", respond=lambda m, call=call: {"content": "Updating.", "tool_calls": [call]})
+                self.assertEqual(value, result["tool_calls"][0]["arguments"]["emergency_contact"]["name"])
 
 
 @unittest.skipUnless(importlib.util.find_spec("presidio_analyzer"), "presidio-analyzer not installed")
@@ -908,6 +971,9 @@ class RealPresidioGatewaySmokeTest(_GatewayTestCase):
                 wrapped = self.wrap(model, store=store, sink=sink, policy=_acceptance_policy(), detector=detector)
                 wrapped([{"role": "user", "content": CONTACT_TEXT}] + _lookup("c1", record), TOOLS, CTX)
                 _assert_contact_whole(self, model.received[0][0], self.trace_text(sink))
+
+    def test_padded_tool_value_protects_unpadded_phrase_real_presidio(self):
+        _assert_padded_value_swept(self, CompositeDetector(PatternDetector(), ContactNameDetector(), PresidioDetector.from_spacy_model()))
 
 
 class FailClosedTest(_GatewayTestCase):

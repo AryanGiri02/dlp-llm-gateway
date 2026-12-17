@@ -58,9 +58,13 @@ problem.
   pattern also matches other codes, a capitalized multi-word phrase placed in an
   emergency-contact slot (for example a team name) is treated as a name, and the
   known-value sweep redacts every whole-word occurrence of a tokenized value,
-  including very short ones. Values with no letter or digit (such as `-` or a
-  blank) are never swept, and a longer detected value that overlaps a known
-  value is replaced whole, with the longer value's category.
+  including very short ones. The sweep ignores leading and trailing whitespace
+  and zero-width characters on a tokenized value, so a stored `" Blake Sample "`
+  also protects `Blake Sample` in text; the typed phrase gets its own
+  placeholder, and the padded value keeps its exact one. Values with no letter
+  or digit (such as `-` or a blank) are never swept, and a longer detected
+  value that overlaps a known value is replaced whole, with the longer value's
+  category.
 - **Allowed structured fields are not scanned.** A field whose rule is `allow`
   passes as is, even if it happens to contain a name.
 - **JSON-looking plain text fails closed.** A plain-text tool result that starts
