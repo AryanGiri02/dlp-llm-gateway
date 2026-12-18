@@ -212,11 +212,16 @@ sequenceDiagram
     end
     W->>S: get_or_create(scope, category, value)
     S-->>W: placeholder such as NAME_2_TAG
-    W->>T: emit MODEL_REQUEST event (protected payload, counts)
+    opt request has findings
+        W->>T: emit MODEL_REQUEST event (protected payload, counts)
+    end
     W->>M: protected messages, deep copy of tools
     M-->>W: content, tool_calls with placeholders
     W->>S: resolve(scope, token) for placeholders in content
-    W->>T: emit MODEL_RESPONSE event (still tokenized, unresolved count)
+    S-->>W: real value or nothing, used only to count unresolved ones
+    opt response has findings
+        W->>T: emit MODEL_RESPONSE event (still tokenized, unresolved count)
+    end
     W->>W: check each tool call against the tool contract
     W->>S: resolve(scope, token) for placeholders in tool calls
     S-->>W: real value, or nothing for a foreign token
@@ -339,7 +344,7 @@ Boundaries:
   to WARNING because its DEBUG output contains analyzed text. With the optional
   Redis store, `RedisTokenStore.from_url` raises the `redis` logger to INFO,
   because redis-py's DEBUG records for a failed call include the server host;
-  keep it there yourself if you inject your own client. redis-py also logs one
+  keep it there yourself if you inject your own client. redis-py 8.2.1 also logs one
   WARNING naming the server host and port (no password, values or tokens) when
   the server or a proxy does not support `HELLO` (RESP3) and it falls back to
   RESP2 ("Server/proxy at host:port does not support HELLO"); use a server
@@ -585,8 +590,9 @@ Only results recorded in this repository are quoted here. There are no
 detector accuracy, latency or throughput numbers.
 
 - **Test suite.** `PYTHONPATH=src python3.12 -m unittest discover -s tst -t . -v`
-  runs everything with the standard library; tests that need Presidio are
-  skipped when it is not installed, and run inside the `presidio` venv.
+  runs everything with the standard library; tests that need Presidio or
+  redis-py are skipped when they are not installed, and run inside a venv
+  with the `presidio` or `redis` extra.
 - **Acceptance.** [`tst/acceptance_map.json`](../tst/acceptance_map.json) maps
   F1-F7 and AC1-AC8 to tests in
   [`tst/test_acceptance.py`](../tst/test_acceptance.py) (see

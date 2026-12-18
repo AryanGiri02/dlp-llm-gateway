@@ -16,6 +16,9 @@ key, no network call at runtime and no real personal data. One optional V2
 path, described below, can connect to a Redis-compatible server; it is not used
 unless you turn it on.
 
+Design, trust boundaries and limitations: [docs/design.md](docs/design.md).
+Demo script: [docs/demo.md](docs/demo.md).
+
 ## Architecture
 
 ```mermaid
@@ -31,21 +34,23 @@ flowchart LR
     Model["model_call(messages, tools)"]
     Agent -->|"1. messages, tools, ctx"| W
     W -->|"2. decide per field"| Policy
-    W -->|"3. detect(text)"| Det
-    W -->|"4. get_or_create, known_values"| Store
-    W -->|"5. request event, protected"| Trace
-    W -->|"6. protected messages"| Model
-    Model -.->|"7. tool_calls with placeholders"| W
-    W -->|"8. response event, still tokenized"| Trace
-    W -->|"9. resolve(scope, token)"| Store
-    W -.->|"10. rehydrated tool_calls"| Agent
-    Agent -->|"11. execute(call_id, name, arguments)"| Tools
-    Tools -.->|"12. tool result, sent on the next wrapped call"| Agent
+    W -->|"3. known_values(scope), with a detector"| Store
+    W -->|"4. detect(text), with a detector"| Det
+    W -->|"5. get_or_create(scope, category, value)"| Store
+    W -->|"6. request event if it has findings"| Trace
+    W -->|"7. protected messages"| Model
+    Model -.->|"8. tool_calls with placeholders"| W
+    W -->|"9. response event if it has findings, still tokenized"| Trace
+    W -->|"10. resolve(scope, token)"| Store
+    W -.->|"11. rehydrated tool_calls"| Agent
+    Agent -->|"12. execute(call_id, name, arguments)"| Tools
+    Tools -.->|"13. tool result, sent on the next wrapped call"| Agent
     Store -.-|"optional RedisTokenStore"| Redis
 ```
 
-Solid arrows are calls, dashed arrows are returns. **The gateway never runs a
-tool:** it returns rehydrated tool calls, and the agent runs them.
+Solid arrows are calls, dashed arrows are returns. A trace event is emitted
+only when it has findings (a category count or an unresolved placeholder).
+**The gateway never runs a tool:** it returns rehydrated tool calls, and the agent runs them.
 [docs/design.md](docs/design.md#3-one-call-end-to-end) has the step-by-step
 sequence and the interface diagram.
 
@@ -95,8 +100,8 @@ sequence and the interface diagram.
 PYTHONPATH=src python3.12 -m unittest discover -s tst -t . -v
 ```
 
-This runs the whole suite. Tests that need Presidio are skipped when it is not
-installed. No key, network or setup is needed.
+This runs the whole suite. Tests that need Presidio or redis-py are skipped
+when they are not installed. No key, network or setup is needed.
 
 ## Optional: install the local Presidio engine
 
@@ -168,6 +173,13 @@ processes can share one session's tokens. It is off unless you construct it.
 
 ```bash
 python -m pip install -e '.[redis]'
+```
+
+Then run the full suite again; the offline Redis tests (on an in-process fake,
+no server) now run too:
+
+```bash
+python -m unittest discover -s tst -t . -v
 ```
 
 ```python
