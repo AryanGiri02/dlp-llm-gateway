@@ -34,7 +34,7 @@ Deferred, not built:
 
 - The rest of the real-server proof for the Redis store: the live latency
   probe and the final sweep. One opt-in live run is recorded (64/64 passed,
-  see README).
+  see [design.md](design.md#recorded-live-run)).
 - A two-process proof for the Redis store.
 - An atomic Redis delete (a deletion marker checked by a Lua script or a
   `WATCH` transaction), so a write racing `delete_scope` cannot keep raw values
