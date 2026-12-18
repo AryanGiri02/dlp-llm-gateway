@@ -126,7 +126,7 @@ At runtime `PresidioDetector.from_spacy_model()` never downloads a model, sets
 check uses its bundled suffix list instead of fetching one, and raises the
 `presidio-analyzer` logger to WARNING because its DEBUG output contains raw text.
 
-## Demo
+## Optional: run the demo
 
 ```bash
 printf 'Please make my manager my emergency contact.\nexit\n' | python -m dlp_gateway.demo   # inside the venv above
