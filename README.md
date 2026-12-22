@@ -28,36 +28,47 @@ flowchart LR
         Lookup["lookup_employee"]
         Update["update_record"]
     end
-    W["wrapped(messages, tools, ctx)<br/>from gateway()"]
+    subgraph Gateway["Gateway"]
+        W["wrapped(messages,<br/>tools, ctx)<br/>from gateway()"]
+        MP["MessageProtector<br/>(structured JSON)"]
+        FP["FreeTextProtector<br/>(sentences, only<br/>with a detector)"]
+    end
     Policy["FieldPolicy"]
-    Det["Detector<br/>(patterns, contact-slot rule,<br/>Presidio)"]
     Store["TokenStore<br/>(InMemoryTokenStore)"]
-    Redis[("Redis-compatible server")]
+    Redis[("Redis-compatible<br/>server")]
+    Det["Detector<br/>(patterns,<br/>contact-slot rule,<br/>Presidio)"]
     Trace["TraceSink"]
-    Model["model_call(messages, tools)"]
+    Model["model_call(<br/>messages, tools)"]
     Agent -->|"1. messages,<br/>tools, ctx"| W
-    W -->|"2. decide<br/>per field"| Policy
-    W -->|"3. known_values(scope),<br/>with a detector"| Store
-    W -->|"4. detect(text),<br/>with a detector"| Det
-    W -->|"5. get_or_create(<br/>scope, category, value)"| Store
-    W -->|"6. request event<br/>if it has findings"| Trace
-    W -->|"7. protected<br/>messages"| Model
-    Model -.->|"8. tool_calls with<br/>placeholders"| W
-    W -->|"9. response event<br/>if it has findings,<br/>still tokenized"| Trace
-    W -->|"10. resolve(<br/>scope, token)"| Store
-    W -.->|"11. rehydrated<br/>tool_calls"| Agent
-    Agent -->|"12. execute(call_id,<br/>name, arguments)"| Lookup
-    Lookup -.->|"13. tool result,<br/>sent on the next<br/>wrapped call"| Agent
-    Agent ==>|"14. next wrapped call:<br/>steps 1 to 11 repeat,<br/>model asks for<br/>update_record"| W
-    Agent ==>|"15. execute(call_id,<br/>name, arguments)"| Update
-    Update -.->|"16. status,<br/>run ends"| Agent
+    W -->|"2. tool arguments<br/>and tool results"| MP
+    MP <-->|"3. decide per field,<br/>returns action (strip,<br/>tokenize or allow)<br/>and category"| Policy
+    W -->|"4. message text"| FP
+    FP <-->|"5. known_values(scope),<br/>returns (category,<br/>value) pairs"| Store
+    FP <-->|"6. detect(text),<br/>returns spans<br/>(start, end, category)"| Det
+    MP <-->|"7. get_or_create(<br/>scope, category, value),<br/>returns placeholder"| Store
+    FP <-->|"7. get_or_create(<br/>scope, category, value),<br/>returns placeholder"| Store
+    MP -.->|"8. protected copy<br/>of the JSON"| W
+    FP -.->|"8. protected copy<br/>of the text"| W
+    W -->|"9. request event<br/>if it has findings"| Trace
+    W -->|"10. protected<br/>messages"| Model
+    Model -.->|"11. tool_calls with<br/>placeholders"| W
+    W -->|"12. response event<br/>if it has findings,<br/>still tokenized"| Trace
+    W <-->|"13. resolve(<br/>scope, token),<br/>returns real value"| Store
+    W -.->|"14. rehydrated<br/>tool_calls"| Agent
+    Agent -->|"15. execute(call_id,<br/>name, arguments)"| Lookup
+    Lookup -.->|"16. tool result,<br/>sent on the next<br/>wrapped call"| Agent
+    Agent ==>|"17. next wrapped call:<br/>steps 1 to 14 repeat,<br/>model asks for<br/>update_record"| W
+    Agent ==>|"18. execute(call_id,<br/>name, arguments)"| Update
+    Update -.->|"19. status,<br/>run ends"| Agent
     Store -.-|"optional<br/>RedisTokenStore"| Redis
 ```
 
-Solid arrows are calls, dashed arrows are returns. Steps 1 to 13 are the first
-wrapped call, where the model asks for `lookup_employee`. The thick arrows (14
-and 15) are the second one, where it asks for `update_record`. A trace event is emitted
-only when it has findings (a category count or an unresolved placeholder).
+Solid arrows are calls, dashed arrows are returns, and two-headed arrows are a
+call with its reply. Both protectors swap sensitive values for placeholders;
+`MessageProtector` also drops fields marked `strip`. Steps 1 to 16 are the first
+wrapped call, where the model asks for `lookup_employee`. The thick arrows (17
+and 18) are the second one, where it asks for `update_record`. A trace event is
+emitted only when it has findings (a category count or an unresolved placeholder).
 **The gateway never runs a tool:** it returns rehydrated tool calls, and the agent runs them.
 [docs/design.md](docs/design.md#3-one-call-end-to-end) has the step-by-step
 sequence and the interface diagram.
