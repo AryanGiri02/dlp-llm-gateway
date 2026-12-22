@@ -21,6 +21,34 @@ Demo script: [docs/demo.md](docs/demo.md).
 
 ## Architecture
 
+### Overview
+
+The agent works with real values. The gateway sits between it and the model, so
+the model gets placeholders in place of detected or policy-marked sensitive values.
+
+```mermaid
+flowchart LR
+    User["User"]
+    Agent["Agent"]
+    GW["DLP Gateway"]
+    LLM["LLM<br/>(scripted in<br/>the demo)"]
+    Tools["HR Tools<br/>(fake data)"]
+    Final["Final response"]
+    User -->|"1. request"| Agent
+    Agent -->|"2. real values"| GW
+    GW -->|"3. messages with<br/>placeholders"| LLM
+    LLM -->|"4. tool call with<br/>placeholders"| GW
+    GW -->|"5. tool call with<br/>real values"| Agent
+    Agent -->|"6. run the tool"| Tools
+    Tools -->|"7. tool result"| Agent
+    Agent -->|"8. done"| Final
+```
+
+Steps 2 to 7 run twice in the demo: first to look up the employee, then to
+update the record.
+
+### Detailed flow
+
 ```mermaid
 flowchart LR
     Agent["Agent (StandInAgent)"]
@@ -40,35 +68,34 @@ flowchart LR
     Trace["TraceSink"]
     Model["model_call(<br/>messages, tools)"]
     Agent -->|"1. messages,<br/>tools, ctx"| W
-    W -->|"2. tool arguments<br/>and tool results"| MP
-    MP <-->|"3. decide per field,<br/>returns action (strip,<br/>tokenize or allow)<br/>and category"| Policy
-    W -->|"4. message text"| FP
-    FP <-->|"5. known_values(scope),<br/>returns (category,<br/>value) pairs"| Store
-    FP <-->|"6. detect(text),<br/>returns spans<br/>(start, end, category)"| Det
-    MP <-->|"7. get_or_create(<br/>scope, category, value),<br/>returns placeholder"| Store
-    FP <-->|"7. get_or_create(<br/>scope, category, value),<br/>returns placeholder"| Store
-    MP -.->|"8. protected copy<br/>of the JSON"| W
-    FP -.->|"8. protected copy<br/>of the text"| W
+    W -->|"2. tool arguments<br/>and tool results<br/>8. returns protected<br/>copy of the JSON"| MP
+    MP -->|"3. decide per field,<br/>returns action<br/>and category"| Policy
+    W -->|"4. message text<br/>8. returns protected<br/>copy of the text"| FP
+    FP -->|"5. known_values(),<br/>returns (category,<br/>value) pairs"| Store
+    FP -->|"6. detect(text),<br/>returns spans<br/>(start, end, category)"| Det
+    MP -->|"7. get_or_create(),<br/>returns placeholder"| Store
+    FP -->|"7. get_or_create(),<br/>returns placeholder"| Store
     W -->|"9. request event<br/>if it has findings"| Trace
     W -->|"10. protected<br/>messages"| Model
     Model -.->|"11. tool_calls with<br/>placeholders"| W
     W -->|"12. response event<br/>if it has findings,<br/>still tokenized"| Trace
-    W <-->|"13. resolve(<br/>scope, token),<br/>returns real value"| Store
+    W -->|"13. resolve(),<br/>returns real value"| Store
     W -.->|"14. rehydrated<br/>tool_calls"| Agent
-    Agent -->|"15. execute(call_id,<br/>name, arguments)"| Lookup
-    Lookup -.->|"16. tool result,<br/>sent on the next<br/>wrapped call"| Agent
+    Agent -->|"15. execute(call_id,<br/>name, arguments)<br/>16. returns tool result,<br/>sent on the next<br/>wrapped call"| Lookup
     Agent ==>|"17. next wrapped call:<br/>steps 1 to 14 repeat,<br/>model asks for<br/>update_record"| W
-    Agent ==>|"18. execute(call_id,<br/>name, arguments)"| Update
-    Update -.->|"19. status,<br/>run ends"| Agent
+    Agent ==>|"18. execute(call_id,<br/>name, arguments)<br/>19. returns status,<br/>run ends"| Update
     Store -.-|"optional<br/>RedisTokenStore"| Redis
 ```
 
-Solid arrows are calls, dashed arrows are returns, and two-headed arrows are a
-call with its reply. Both protectors swap sensitive values for placeholders;
-`MessageProtector` also drops fields marked `strip`. Steps 1 to 16 are the first
-wrapped call, where the model asks for `lookup_employee`. The thick arrows (17
-and 18) are the second one, where it asks for `update_record`. A trace event is
-emitted only when it has findings (a category count or an unresolved placeholder).
+Solid arrows are calls and point away from the caller; "returns" in a label is
+what comes back on that arrow. Dashed arrows are separate returns. The policy
+action is `strip`, `tokenize` or `allow`, and every store call is limited to the
+caller's scope (tenant + session). Both protectors swap sensitive values for
+placeholders; `MessageProtector` also drops fields marked `strip`. Steps 1 to 16
+are the first wrapped call, where the model asks for `lookup_employee`. The thick
+arrows (17 to 19) are the second one, where it asks for `update_record`. A trace
+event is emitted only when it has findings (a category count or an unresolved
+placeholder).
 **The gateway never runs a tool:** it returns rehydrated tool calls, and the agent runs them.
 [docs/design.md](docs/design.md#3-one-call-end-to-end) has the step-by-step
 sequence and the interface diagram.
