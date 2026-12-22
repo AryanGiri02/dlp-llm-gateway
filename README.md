@@ -25,27 +25,27 @@ Demo script: [docs/demo.md](docs/demo.md).
 flowchart LR
     Agent["Agent (StandInAgent)"]
     Tools["Fake HR tools (FakeHRTools)"]
-    W["wrapped(messages, tools, ctx) from gateway()"]
+    W["wrapped(messages, tools, ctx)<br/>from gateway()"]
     Policy["FieldPolicy"]
-    Det["Detector (patterns, contact-slot rule, Presidio)"]
-    Store["TokenStore (InMemoryTokenStore)"]
+    Det["Detector<br/>(patterns, contact-slot rule,<br/>Presidio)"]
+    Store["TokenStore<br/>(InMemoryTokenStore)"]
     Redis[("Redis-compatible server")]
     Trace["TraceSink"]
     Model["model_call(messages, tools)"]
-    Agent -->|"1. messages, tools, ctx"| W
-    W -->|"2. decide per field"| Policy
-    W -->|"3. known_values(scope), with a detector"| Store
-    W -->|"4. detect(text), with a detector"| Det
-    W -->|"5. get_or_create(scope, category, value)"| Store
-    W -->|"6. request event if it has findings"| Trace
-    W -->|"7. protected messages"| Model
-    Model -.->|"8. tool_calls with placeholders"| W
-    W -->|"9. response event if it has findings, still tokenized"| Trace
-    W -->|"10. resolve(scope, token)"| Store
-    W -.->|"11. rehydrated tool_calls"| Agent
-    Agent -->|"12. execute(call_id, name, arguments)"| Tools
-    Tools -.->|"13. tool result, sent on the next wrapped call"| Agent
-    Store -.-|"optional RedisTokenStore"| Redis
+    Agent -->|"1. messages,<br/>tools, ctx"| W
+    W -->|"2. decide<br/>per field"| Policy
+    W -->|"3. known_values(scope),<br/>with a detector"| Store
+    W -->|"4. detect(text),<br/>with a detector"| Det
+    W -->|"5. get_or_create(<br/>scope, category, value)"| Store
+    W -->|"6. request event<br/>if it has findings"| Trace
+    W -->|"7. protected<br/>messages"| Model
+    Model -.->|"8. tool_calls with<br/>placeholders"| W
+    W -->|"9. response event<br/>if it has findings,<br/>still tokenized"| Trace
+    W -->|"10. resolve(<br/>scope, token)"| Store
+    W -.->|"11. rehydrated<br/>tool_calls"| Agent
+    Agent -->|"12. execute(call_id,<br/>name, arguments)"| Tools
+    Tools -.->|"13. tool result,<br/>sent on the next<br/>wrapped call"| Agent
+    Store -.-|"optional<br/>RedisTokenStore"| Redis
 ```
 
 Solid arrows are calls, dashed arrows are returns. A trace event is emitted
