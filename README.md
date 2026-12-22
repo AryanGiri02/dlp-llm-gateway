@@ -24,7 +24,10 @@ Demo script: [docs/demo.md](docs/demo.md).
 ```mermaid
 flowchart LR
     Agent["Agent (StandInAgent)"]
-    Tools["Fake HR tools (FakeHRTools)"]
+    subgraph Tools["Fake HR tools (FakeHRTools)"]
+        Lookup["lookup_employee"]
+        Update["update_record"]
+    end
     W["wrapped(messages, tools, ctx)<br/>from gateway()"]
     Policy["FieldPolicy"]
     Det["Detector<br/>(patterns, contact-slot rule,<br/>Presidio)"]
@@ -43,12 +46,17 @@ flowchart LR
     W -->|"9. response event<br/>if it has findings,<br/>still tokenized"| Trace
     W -->|"10. resolve(<br/>scope, token)"| Store
     W -.->|"11. rehydrated<br/>tool_calls"| Agent
-    Agent -->|"12. execute(call_id,<br/>name, arguments)"| Tools
-    Tools -.->|"13. tool result,<br/>sent on the next<br/>wrapped call"| Agent
+    Agent -->|"12. execute(call_id,<br/>name, arguments)"| Lookup
+    Lookup -.->|"13. tool result,<br/>sent on the next<br/>wrapped call"| Agent
+    Agent ==>|"14. next wrapped call:<br/>steps 1 to 11 repeat,<br/>model asks for<br/>update_record"| W
+    Agent ==>|"15. execute(call_id,<br/>name, arguments)"| Update
+    Update -.->|"16. status,<br/>run ends"| Agent
     Store -.-|"optional<br/>RedisTokenStore"| Redis
 ```
 
-Solid arrows are calls, dashed arrows are returns. A trace event is emitted
+Solid arrows are calls, dashed arrows are returns. Steps 1 to 13 are the first
+wrapped call, where the model asks for `lookup_employee`. The thick arrows (14
+and 15) are the second one, where it asks for `update_record`. A trace event is emitted
 only when it has findings (a category count or an unresolved placeholder).
 **The gateway never runs a tool:** it returns rehydrated tool calls, and the agent runs them.
 [docs/design.md](docs/design.md#3-one-call-end-to-end) has the step-by-step
