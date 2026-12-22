@@ -21,6 +21,34 @@ Demo script: [docs/demo.md](docs/demo.md).
 
 ## Architecture
 
+### Overview
+
+The agent works with real values. The gateway sits between it and the model, so
+the model gets placeholders in place of detected or policy-marked sensitive values.
+
+```mermaid
+flowchart LR
+    User["User"]
+    Agent["Agent"]
+    GW["DLP Gateway"]
+    LLM["LLM<br/>(scripted stand-in<br/>in the demo)"]
+    Tools["HR Tools<br/>(fake data)"]
+    Final["Final response"]
+    User -->|"1. request"| Agent
+    Agent -->|"2. real values"| GW
+    GW -->|"3. placeholders"| LLM
+    LLM -->|"4. tool call with<br/>placeholders"| GW
+    GW -->|"5. tool call with<br/>real values"| Agent
+    Agent -->|"6. run the tool"| Tools
+    Tools -->|"7. tool result"| Agent
+    Agent -->|"8. done"| Final
+```
+
+Steps 2 to 7 run twice in the demo: first to look up the employee, then to
+update the record.
+
+### Detailed flow
+
 ```mermaid
 flowchart LR
     Agent["Agent (StandInAgent)"]
