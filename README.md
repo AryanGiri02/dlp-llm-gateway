@@ -31,12 +31,12 @@ flowchart LR
     User["User"]
     Agent["Agent"]
     GW["DLP Gateway"]
-    LLM["LLM<br/>(scripted stand-in<br/>in the demo)"]
+    LLM["LLM<br/>(scripted in<br/>the demo)"]
     Tools["HR Tools<br/>(fake data)"]
     Final["Final response"]
     User -->|"1. request"| Agent
     Agent -->|"2. real values"| GW
-    GW -->|"3. placeholders"| LLM
+    GW -->|"3. messages with<br/>placeholders"| LLM
     LLM -->|"4. tool call with<br/>placeholders"| GW
     GW -->|"5. tool call with<br/>real values"| Agent
     Agent -->|"6. run the tool"| Tools
@@ -69,19 +69,19 @@ flowchart LR
     Model["model_call(<br/>messages, tools)"]
     Agent -->|"1. messages,<br/>tools, ctx"| W
     W -->|"2. tool arguments<br/>and tool results"| MP
-    MP <-->|"3. decide per field,<br/>returns action (strip,<br/>tokenize or allow)<br/>and category"| Policy
+    MP -->|"3. decide per field,<br/>returns action<br/>and category"| Policy
     W -->|"4. message text"| FP
-    FP <-->|"5. known_values(scope),<br/>returns (category,<br/>value) pairs"| Store
-    FP <-->|"6. detect(text),<br/>returns spans<br/>(start, end, category)"| Det
-    MP <-->|"7. get_or_create(<br/>scope, category, value),<br/>returns placeholder"| Store
-    FP <-->|"7. get_or_create(<br/>scope, category, value),<br/>returns placeholder"| Store
+    FP -->|"5. known_values(),<br/>returns (category,<br/>value) pairs"| Store
+    FP -->|"6. detect(text),<br/>returns spans<br/>(start, end, category)"| Det
+    MP -->|"7. get_or_create(),<br/>returns placeholder"| Store
+    FP -->|"7. get_or_create(),<br/>returns placeholder"| Store
     MP -.->|"8. protected copy<br/>of the JSON"| W
     FP -.->|"8. protected copy<br/>of the text"| W
     W -->|"9. request event<br/>if it has findings"| Trace
     W -->|"10. protected<br/>messages"| Model
     Model -.->|"11. tool_calls with<br/>placeholders"| W
     W -->|"12. response event<br/>if it has findings,<br/>still tokenized"| Trace
-    W <-->|"13. resolve(<br/>scope, token),<br/>returns real value"| Store
+    W -->|"13. resolve(),<br/>returns real value"| Store
     W -.->|"14. rehydrated<br/>tool_calls"| Agent
     Agent -->|"15. execute(call_id,<br/>name, arguments)"| Lookup
     Lookup -.->|"16. tool result,<br/>sent on the next<br/>wrapped call"| Agent
@@ -91,8 +91,10 @@ flowchart LR
     Store -.-|"optional<br/>RedisTokenStore"| Redis
 ```
 
-Solid arrows are calls, dashed arrows are returns, and two-headed arrows are a
-call with its reply. Both protectors swap sensitive values for placeholders;
+Solid arrows are calls and point away from the caller; "returns" in a label is
+what comes back. Dashed arrows are separate returns. The policy action is
+`strip`, `tokenize` or `allow`, and every store call is limited to the caller's
+scope (tenant + session). Both protectors swap sensitive values for placeholders;
 `MessageProtector` also drops fields marked `strip`. Steps 1 to 16 are the first
 wrapped call, where the model asks for `lookup_employee`. The thick arrows (17
 and 18) are the second one, where it asks for `update_record`. A trace event is
